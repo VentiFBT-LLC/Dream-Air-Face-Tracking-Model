@@ -24,7 +24,7 @@ from tkinter import ttk
 from PIL import Image, ImageTk
 
 from eyetrack import __version__
-from eyetrack.config import CONFIG_PATH, PROJECT_ROOT, ensure_config_file, load_config, resolve_path
+from eyetrack.config import CONFIG_PATH, PROJECT_ROOT, ensure_config_file, load_config, resolve_path, save_setting
 from eyetrack.eyecheck import EyeVisibility
 from eyetrack.inspect_session import summarize
 from eyetrack.mjpeg import LatestFrameReader, decode_gray
@@ -250,6 +250,22 @@ class App:
                                "#80e080" if k.startswith("open") else "#5fb0ff")
         self.gaze_c = tk.Canvas(t, width=170, height=140, bg="#151515", highlightthickness=0)
         self.gaze_c.grid(row=2, column=3, padx=8, pady=4, sticky="n")
+        adj = ttk.LabelFrame(t, text="Adjust (saved automatically)")
+        adj.grid(row=3, column=0, columnspan=4, sticky="we", padx=6, pady=4)
+        self.adj_vars = {}
+        for i, (key, label, lo, hi) in enumerate((("pitch_offset_deg", "Gaze up / down", -10, 10),
+                                                  ("yaw_offset_deg", "Gaze left / right", -10, 10),
+                                                  ("gaze_gain", "Gaze strength", 0.5, 2.0))):
+            ttk.Label(adj, text=label, width=16).grid(row=i, column=0, sticky="w", padx=4)
+            var = tk.DoubleVar(value=float(self.cfg["live"].get(key, 0.0)))
+            val = ttk.Label(adj, width=6)
+            sc = ttk.Scale(adj, from_=lo, to=hi, variable=var, length=300,
+                           command=lambda v, k=key, var=var, lbl=val: self._adjust(k, var, lbl))
+            sc.grid(row=i, column=1, padx=4, pady=1)
+            val.grid(row=i, column=2, sticky="w")
+            val.configure(text=f"{var.get():+.1f}" if "offset" in key else f"{var.get():.2f}x")
+            self.adj_vars[key] = var
+        ttk.Button(adj, text="Reset", command=self._reset_adjust).grid(row=0, column=3, padx=8)
         self.gaze_c.create_line(85, 0, 85, 140, fill="#333")
         self.gaze_c.create_line(0, 70, 170, 70, fill="#333")
         self.dot_l = self.gaze_c.create_oval(0, 0, 0, 0, fill="#ff7070", width=0)
@@ -541,6 +557,20 @@ class App:
             return
         self.live_btn.configure(text="Stop live tracking")
         self.log("Live tracking started. In VRCFT, use the EyeTrackVR module (and turn off SRanibro's module).")
+
+    def _adjust(self, key, var, lbl):
+        v = round(float(var.get()), 1 if "offset" in key else 2)
+        self.cfg["live"][key] = v  # live tracking reads this every frame
+        lbl.configure(text=f"{v:+.1f}" if "offset" in key else f"{v:.2f}x")
+        if getattr(self, "_save_job", None):
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(500, lambda: save_setting("live", key, v))
+
+    def _reset_adjust(self):
+        for key, var in self.adj_vars.items():
+            var.set(1.0 if key == "gaze_gain" else 0.0)
+            self.cfg["live"][key] = var.get()
+            save_setting("live", key, var.get())
 
     def start_calibrate(self):
         if self.busy == "calibrate":

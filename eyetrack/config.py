@@ -60,7 +60,9 @@ DEFAULTS = {
         "osc_extra_port": 0,
         "module_port": 8890,         # our own "Dream Air Eye Tracking" VRCFT module
         "send_etvr": True,           # also send to the EyeTrackVR module (harmless if not installed)         # optional second receiver (0 = off), gets the same /v2/... messages
-        "gaze_gain": 1.0,            # >1 exaggerates eye movement on the avatar
+        "gaze_gain": 1.0,
+        "pitch_offset_deg": 0.0,     # + moves the avatar's gaze up, - down
+        "yaw_offset_deg": 0.0,       # + moves it right, - left            # >1 exaggerates eye movement on the avatar
         "max_gaze_deg": 45.0,        # avatar gaze at full deflection (EyeLeftX = 1)
         "gaze_min_cutoff": 1.2,      # One Euro filter: lower = smoother when still
         "gaze_beta": 0.04,           # One Euro filter: higher = less lag on fast moves
@@ -122,6 +124,22 @@ def load_config(path=None):
                 pass
             return merged
     return _merge(DEFAULTS, user)
+
+
+def save_setting(section, key, value, path=None):
+    """Changes one value in config.json, keeping everything else."""
+    path = Path(path) if path else CONFIG_PATH
+    data = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    data.setdefault(section, {})[key] = value
+    try:
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def resolve_path(p):

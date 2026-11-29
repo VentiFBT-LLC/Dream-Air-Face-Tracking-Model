@@ -271,6 +271,9 @@ class PostProcessor:
         else:
             yaw, pitch = self.held  # both eyes closed: hold where you were looking
         yaw_f, pitch_f = self.f["yaw"](yaw, t), self.f["pitch"](pitch, t)
+        # personal offsets (Live tab sliders): e.g. avatar eyes look a little too high
+        yaw_f += lc.get("yaw_offset_deg", 0.0)
+        pitch_f += lc.get("pitch_offset_deg", 0.0)
         if lc["fuse_eyes"]:
             gl = (yaw_f + self.vergence / 2, pitch_f)
             gr = (yaw_f - self.vergence / 2, pitch_f)
