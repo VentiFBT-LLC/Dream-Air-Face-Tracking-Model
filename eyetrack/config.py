@@ -29,11 +29,12 @@ DEFAULTS = {
         "fixation_settle_s": 0.7,
         "fixation_record_s": 1.0,
         "pursuit_seconds": 20.0,
-        "eyelid_settle_s": 1.0,
-        "eyelid_step_s": 3.0,
+        "eyelid_settle_s": 3.0,
+        "eyelid_step_s": 3.5,
         "blink_natural_s": 6.0,
-        "ramp_seconds": 6.0,
+        "ramp_seconds": 8.0,
         "texture_width_px": 800,
+        "voice": True,               # spoken prompts (Windows voice)
         "seed": None,
     },
     "model": {

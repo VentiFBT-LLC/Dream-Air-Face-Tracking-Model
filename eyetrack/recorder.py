@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .config import load_config, resolve_path
 from .mjpeg import open_eye_readers
-from .overlay import DesktopDisplay, Geometry, NullDisplay, Renderer, SteamVRDisplay, beep
+from .overlay import DesktopDisplay, Geometry, NullDisplay, Renderer, SteamVRDisplay, Voice, beep
 from .eyecheck import EyeVisibility
 from .protocol import build_protocol, total_seconds
 
@@ -152,13 +152,16 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
     started = datetime.now().isoformat(timespec="seconds")
     log(f"Recording to {folder}")
 
+    voice = Voice() if rc.get("voice", True) else None
     t_session = time.perf_counter()
     aborted = False
+    prev_phase = None
     try:
         for idx, step in enumerate(steps):
             log(f"[{idx + 1}/{len(steps)}] {step.text}")
-            if step.beep_start:
-                beep(520, 120)
+            if voice and (step.kind not in ("fixation",) or step.phase != prev_phase):
+                voice.say(step.say or step.text.replace("...", "."))
+            prev_phase = step.phase
             t0 = time.perf_counter()
             shown_state, last_push = None, 0.0
             shown_target = step.target_at(0.0)
@@ -174,10 +177,20 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
 
                 target = step.target_at(t)
                 scale = 1.0 + 2.0 * (1.0 - t / step.settle) if (step.shrink_dot and settle and step.settle > 0) else 1.0
+                # countdown for eyelid prompts: "get ready" during settle, then seconds until the end beep
+                countdown = None
+                if step.kind in ("eyelid", "ramp"):
+                    if settle:
+                        countdown = f"Get ready... {math.ceil(step.settle - t)}"
+                    else:
+                        countdown = f"{math.ceil(step.duration - t)}"
+                if step.beep_start and not settle and "start" not in beeped:
+                    beeped.add("start")
+                    beep(520, 120)
                 state = (step.text, None if target is None else (round(target[0], 2), round(target[1], 2)),
-                         round(scale, 2))
+                         round(scale, 2), countdown)
                 if state != shown_state and (shown_state is None or now - last_push >= 1 / 20):
-                    display.show(renderer.render(step.text, target, scale))
+                    display.show(renderer.render(step.text, target, scale, countdown))
                     shown_state, last_push, shown_target = state, now, target
                 if not display.poll():
                     raise KeyboardInterrupt
@@ -187,6 +200,8 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                     if tb <= t and tb not in beeped:
                         beeped.add(tb)
                         beep(760, 150)
+                        if voice and step.say_mid:
+                            voice.say(step.say_mid)
                 if step.record:
                     labels = step.labels_at(t)
                     for eye, reader in eye_readers.items():
@@ -229,6 +244,8 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
             display.close()
         except Exception:
             pass
+        if voice:
+            voice.close()
         writer.close()
 
     meta = {

@@ -46,6 +46,8 @@ class Step:
     gaze_valid_r: float = 1.0
     # ramps: label name -> [(fraction of the recorded part, value), ...]
     ramps: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)
+    say: Optional[str] = None     # spoken version of the prompt (None = speak `text`)
+    say_mid: Optional[str] = None # spoken at the middle beep of a ramp
     beeps_at: List[float] = field(default_factory=list)  # extra beeps, as fractions of the recorded part
     beep_start: bool = False
     beep_end: bool = False
@@ -141,13 +143,16 @@ def eyelid_block(rc, rng):
     ramps = [
         Step(kind="ramp", phase="slow_blink", duration=s + ramp_s, settle=s, target=c,
              text="SLOWLY close your eyes until the beep, then SLOWLY open them until the next beep.",
+             say="Slowly close your eyes, starting at the beep.", say_mid="Now slowly open.",
              ramps={"openness": [(0, 1.0), (0.5, 0.0), (1, 1.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
         Step(kind="ramp", phase="slow_squint", duration=s + ramp_s, settle=s, target=c,
              text="SLOWLY squint harder until the beep, then SLOWLY relax until the next beep.",
+             say="Slowly squint harder, starting at the beep.", say_mid="Now slowly relax.",
              openness_l=NAN, openness_r=NAN,
              ramps={"squint": [(0, 0.0), (0.5, 1.0), (1, 0.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
         Step(kind="ramp", phase="slow_wide", duration=s + ramp_s, settle=s, target=c,
              text="SLOWLY widen your eyes until the beep, then SLOWLY relax until the next beep.",
+             say="Slowly widen your eyes, starting at the beep.", say_mid="Now slowly relax.",
              openness_l=1.0, openness_r=1.0,
              ramps={"wide": [(0, 0.0), (0.5, 1.0), (1, 0.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
     ]
@@ -161,8 +166,8 @@ def eyelid_block(rc, rng):
 def build_protocol(rc, quick=False):
     rng = random.Random(rc.get("seed"))
     if quick:  # short version for testing the setup
-        rc = dict(rc, grid_cols=3, grid_rows=3, pursuit_seconds=6.0, eyelid_step_s=1.5,
-                  blink_natural_s=3.0, ramp_seconds=4.0)
+        rc = dict(rc, grid_cols=3, grid_rows=3, pursuit_seconds=8.0, eyelid_step_s=3.0,
+                  blink_natural_s=4.0, ramp_seconds=7.0)
 
     steps = [Step(kind="message", phase="intro", duration=6.0, record=False,
                   text="Eye tracking calibration. Move only your eyes. Starting soon...")]

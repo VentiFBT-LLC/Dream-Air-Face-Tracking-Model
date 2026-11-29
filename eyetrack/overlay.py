@@ -15,7 +15,7 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-TEXT_BAND_DEG = 7.0   # extra space above the dot area for the prompt text
+TEXT_BAND_DEG = 0.0   # text is drawn inside the dot area, near the middle
 MARGIN_DEG = 6.0
 
 
@@ -59,14 +59,17 @@ def _load_font(size):
 class Renderer:
     def __init__(self, geo):
         self.geo = geo
-        self.font = _load_font(max(14, geo.tex_w // 32))
+        self.font = _load_font(max(14, geo.tex_w // 30))
+        self.big = _load_font(max(20, geo.tex_w // 16))
 
-    def render(self, text, target, dot_scale=1.0):
+    def render(self, text, target, dot_scale=1.0, countdown=None):
         g = self.geo
         img = Image.new("RGBA", (g.tex_w, g.tex_h), (0, 0, 0, 255))  # solid black
         draw = ImageDraw.Draw(img)
-        if text:
-            self._draw_text(draw, text)
+        if text or countdown:
+            # near eye level, on the opposite side of the dot so they never overlap
+            above = target is None or target[1] <= 3.0
+            self._draw_text(draw, text or "", 10.0 if above else -10.0, countdown)
         if target is not None:
             x, y = g.to_px(*g.plane_xy(*target))
             r_out = g.deg_to_px(0.8) * dot_scale
@@ -76,9 +79,9 @@ class Renderer:
             draw.ellipse([x - r_in, y - r_in, x + r_in, y + r_in], fill=(255, 255, 255, 255))
         return img
 
-    def _draw_text(self, draw, text):
+    def _draw_text(self, draw, text, pitch_deg, countdown=None):
         g = self.geo
-        max_w = g.tex_w * 0.92
+        max_w = g.tex_w * 0.7
         words, lines, cur = text.split(), [], ""
         for w in words:
             trial = (cur + " " + w).strip()
@@ -90,12 +93,18 @@ class Renderer:
         if cur:
             lines.append(cur)
         line_h = self.font.size * 1.25 if hasattr(self.font, "size") else 18
-        band_px = g.deg_to_px(TEXT_BAND_DEG)
-        y = max(6, (band_px - line_h * len(lines)) / 2)
+        big_h = (self.big.size * 1.3 if hasattr(self.big, "size") else 28) if countdown else 0
+        total = line_h * len(lines) + big_h
+        _, cy = g.to_px(0.0, g.d * math.tan(math.radians(pitch_deg)))
+        y = cy - total / 2
         for line in lines:
             w = draw.textlength(line, font=self.font)
             draw.text(((g.tex_w - w) / 2, y), line, font=self.font, fill=(240, 240, 240, 255))
             y += line_h
+        if countdown:
+            font = self.big if countdown[:1].isdigit() else self.font
+            w = draw.textlength(countdown, font=font)
+            draw.text(((g.tex_w - w) / 2, y + 4), countdown, font=font, fill=(255, 210, 90, 255))
 
 
 # ---------------------------------------------------------------------- displays
@@ -302,3 +311,46 @@ def beep(freq=880, ms=150):
         else:
             print("\a", end="", flush=True)
     threading.Thread(target=_go, daemon=True).start()
+
+
+class Voice:
+    """Spoken prompts using the Windows built-in voice (no downloads). Silent on other systems.
+
+    One hidden PowerShell process is kept open, so speaking starts without delay.
+    A new line interrupts whatever is still being said.
+    """
+
+    def __init__(self, rate=1):
+        self.proc = None
+        if sys.platform != "win32":
+            return
+        import subprocess
+        script = ("Add-Type -AssemblyName System.Speech; "
+                  "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                  f"$s.Rate = {int(rate)}; "
+                  "while (($l = [Console]::In.ReadLine()) -ne $null) { "
+                  "$s.SpeakAsyncCancelAll(); if ($l.Length -gt 0) { [void]$s.SpeakAsync($l) } }")
+        try:
+            self.proc = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, text=True, creationflags=0x08000000)
+        except OSError:
+            self.proc = None
+
+    def say(self, text):
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            self.proc.stdin.write(text.replace("\n", " ") + "\n")
+            self.proc.stdin.flush()
+        except OSError:
+            pass
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+            self.proc = None

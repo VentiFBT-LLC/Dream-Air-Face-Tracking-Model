@@ -361,8 +361,13 @@ class LiveTracker:
     # ------------------------------------------------------------------ quick calibration
     def quick_calibrate(self, display, renderer, points=None, log=None, stop_event=None):
         """Shows a few dots (and one 'close your eyes'), fits the per-eye correction. ~15 s."""
-        from .overlay import beep
+        from .overlay import Voice, beep
         log = log or self.log
+        voice = Voice() if self.cfg["recorder"].get("voice", True) else None
+
+        def say(t):
+            if voice:
+                voice.say(t)
         stop_event = stop_event or threading.Event()
         if not self.predictor.ready:
             log("No trained model yet - record a session and train first.")
@@ -393,6 +398,7 @@ class LiveTracker:
             return buf
 
         try:
+            say("Quick calibration. Look at each dot.")
             for tgt in points:
                 buf = collect(1.8, 0.8, "Look at the dot.", tgt, "dot")
                 for e in EYES:
@@ -403,15 +409,22 @@ class LiveTracker:
                         samples[e]["pred"].append((yaw, pitch))
                         samples[e]["true"].append(self._eye_target(e, tgt))
                         samples[e]["open"] += [v["open"] for v in vs]
+            say("Close both eyes until the beep.")
+            time.sleep(1.5)
             beep(520, 120)
             buf = collect(2.5, 1.0, "Close both eyes until the beep.", (0, 0), "text")
             beep(990, 180)
+            say("Done.")
             for e in EYES:
                 samples[e]["closed"] += [v["open"] for v in buf[e]]
         except KeyboardInterrupt:
             self.calib.data = old_calib
             log("Calibration cancelled.")
             return False
+        finally:
+            if voice:
+                time.sleep(0.8)
+                voice.close()
 
         new = {}
         for e in EYES:
