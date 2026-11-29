@@ -51,11 +51,6 @@ jobs:
           if (Test-Path dist/DreamAirEyeTracking/selftest_result.txt) { Get-Content dist/DreamAirEyeTracking/selftest_result.txt } else { Write-Host "No self-test result file written" }
           exit $p.ExitCode
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: DreamAirEyeTracking-windows
-          path: DreamAirEyeTracking-windows.zip
-
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
