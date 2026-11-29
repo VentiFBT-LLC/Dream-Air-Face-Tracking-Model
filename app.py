@@ -238,8 +238,10 @@ class App:
         self.live_btn.grid(row=1, column=0, sticky="w", padx=6, pady=4)
         self.cal_btn = ttk.Button(t, text="Quick calibrate (15 s)", command=self.start_calibrate)
         self.cal_btn.grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        ttk.Button(t, text="Mouth: learn neutral face (3 s)", command=self.mouth_neutral).grid(
+            row=1, column=2, sticky="w", padx=6, pady=4)
         self.live_state = ttk.Label(t, text="Not running.")
-        self.live_state.grid(row=1, column=2, columnspan=4, sticky="w", padx=6)
+        self.live_state.grid(row=4, column=0, columnspan=4, sticky="w", padx=6)
         bars = ttk.Frame(t)
         bars.grid(row=2, column=0, columnspan=3, sticky="w", padx=6, pady=4)
         self.bars = {}
@@ -615,6 +617,24 @@ class App:
             var.set(1.0 if key == "gaze_gain" else 0.0)
             self.cfg["live"][key] = var.get()
             save_setting("live", key, var.get())
+
+    def mouth_neutral(self):
+        """Tells our VRCFT module to learn your relaxed mouth for 3 seconds."""
+        import socket
+        try:
+            from eyetrack.overlay import Voice
+            v = Voice()
+            v.say("Relax your face with your mouth gently closed.")
+            threading.Timer(6.0, v.close).start()
+        except Exception:
+            pass
+
+        def send():
+            time.sleep(2.0)  # time to relax after the voice prompt
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.sendto(b"DAMN", ("127.0.0.1", self.cfg["live"].get("module_port", 8890)))
+            self.log("Learning your neutral mouth for 3 seconds... keep your face relaxed.")
+        threading.Thread(target=send, daemon=True).start()
 
     def start_calibrate(self):
         if self.busy == "calibrate":

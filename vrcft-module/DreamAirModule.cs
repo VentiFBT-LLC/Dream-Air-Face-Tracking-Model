@@ -29,6 +29,12 @@ public class DreamAirEyeModule : ExtTrackingModule
     readonly Dictionary<UnifiedExpressions, float> _mouth = new();
     DateTime _mouthLast = DateTime.MinValue;
     bool _mouthOn;
+    // mouth calibration: each shape's resting value (your neutral face) is subtracted
+    readonly Dictionary<UnifiedExpressions, float> _rest = new();
+    readonly Dictionary<UnifiedExpressions, (double sum, int n)> _capture = new();
+    DateTime _captureUntil = DateTime.MinValue;
+    DateTime _lastSave = DateTime.MinValue;
+    string RestFile => Path.Combine(Path.GetDirectoryName(GetType().Assembly.Location) ?? ".", "DreamAirMouthNeutral.json");
 
     public override (bool SupportsEye, bool SupportsExpression) Supported => (true, true);
 
@@ -90,8 +96,63 @@ public class DreamAirEyeModule : ExtTrackingModule
         ["mouthSmileRight"] = new[] { UnifiedExpressions.MouthCornerPullRight, UnifiedExpressions.MouthCornerSlantRight },
     };
 
+    void LoadRest()
+    {
+        try
+        {
+            if (!File.Exists(RestFile)) return;
+            foreach (var line in File.ReadAllLines(RestFile))
+            {
+                var parts = line.Split('=');
+                if (parts.Length == 2 && Enum.TryParse(parts[0], out UnifiedExpressions ex) &&
+                    float.TryParse(parts[1], System.Globalization.NumberStyles.Float,
+                                   System.Globalization.CultureInfo.InvariantCulture, out float v))
+                    _rest[ex] = v;
+            }
+            Logger.LogInformation("Dream Air: loaded mouth neutral ({Count} shapes)", _rest.Count);
+        }
+        catch (Exception e) { Logger.LogWarning("Dream Air: couldn't read mouth neutral: {Msg}", e.Message); }
+    }
+
+    void SaveRest()
+    {
+        try
+        {
+            var lines = _rest.Select(kv => kv.Key + "=" + kv.Value.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture));
+            File.WriteAllLines(RestFile, lines);
+        }
+        catch { }
+    }
+
+    // Called for every new mouth value. Learns the resting value slowly (falls fast, rises very slowly),
+    // or exactly during a "neutral face" capture from the app.
+    float Calibrate(UnifiedExpressions ex, float v)
+    {
+        if (DateTime.UtcNow < _captureUntil)
+        {
+            _capture.TryGetValue(ex, out var c);
+            _capture[ex] = (c.sum + v, c.n + 1);
+        }
+        if (!_rest.TryGetValue(ex, out float rest)) rest = 0f;
+        if (v < rest) rest += (v - rest) * 0.02f;
+        else rest += (v - rest) * 0.00005f;
+        rest = Math.Clamp(rest, 0f, 0.35f);
+        _rest[ex] = rest;
+        return Math.Clamp((v - rest) / (1f - rest), 0f, 1f);
+    }
+
+    void FinishCapture()
+    {
+        foreach (var kv in _capture)
+            if (kv.Value.n > 0) _rest[kv.Key] = Math.Clamp((float)(kv.Value.sum / kv.Value.n), 0f, 0.35f);
+        Logger.LogInformation("Dream Air: mouth neutral captured ({Count} shapes)", _capture.Count);
+        _capture.Clear();
+        SaveRest();
+    }
+
     void StartMouth()
     {
+        LoadRest();
         _mouthThread = new Thread(ReceiveMouth) { IsBackground = true, Name = "DreamAirMouth" };
         _mouthThread.Start();
         Logger.LogInformation("Dream Air: mouth from Baballonia on 127.0.0.1:{Port}", MouthPort);
@@ -153,7 +214,7 @@ public class DreamAirEyeModule : ExtTrackingModule
         if (targets == null) return;
         lock (_lock)
         {
-            foreach (var t in targets) _mouth[t] = v;
+            foreach (var t in targets) _mouth[t] = Calibrate(t, v);
             _mouthLast = DateTime.UtcNow;
         }
     }
@@ -166,6 +227,13 @@ public class DreamAirEyeModule : ExtTrackingModule
             try
             {
                 var data = _udp.Receive(ref any);
+                // "DAMN": capture the mouth's neutral (resting) pose for the next 3 seconds
+                if (data.Length >= 4 && data[0] == 'D' && data[1] == 'A' && data[2] == 'M' && data[3] == 'N')
+                {
+                    lock (_lock) { _capture.Clear(); _captureUntil = DateTime.UtcNow.AddSeconds(3); }
+                    Logger.LogInformation("Dream Air: capturing mouth neutral...");
+                    continue;
+                }
                 // "DAET", uint32 version, then float32 values (little endian)
                 if (data.Length < 8 + 4 * NFloats || data[0] != 'D' || data[1] != 'A' || data[2] != 'E' || data[3] != 'T')
                     continue;
@@ -194,6 +262,17 @@ public class DreamAirEyeModule : ExtTrackingModule
         {
             lock (_lock)
             {
+                if (_captureUntil != DateTime.MinValue && DateTime.UtcNow >= _captureUntil)
+                {
+                    _captureUntil = DateTime.MinValue;
+                    FinishCapture();
+                    _lastSave = DateTime.UtcNow;
+                }
+                else if ((DateTime.UtcNow - _lastSave).TotalMinutes > 2)
+                {
+                    _lastSave = DateTime.UtcNow;
+                    SaveRest();
+                }
                 if ((DateTime.UtcNow - _mouthLast).TotalSeconds < 1.0)
                     foreach (var kv in _mouth)
                         UnifiedTracking.Data.Shapes[(int)kv.Key].Weight = kv.Value;
