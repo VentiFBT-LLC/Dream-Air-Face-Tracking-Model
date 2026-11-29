@@ -11,6 +11,7 @@ Clean-up steps, in order:
 """
 import json
 import math
+import os
 import threading
 import time
 from pathlib import Path
@@ -273,9 +274,23 @@ class PostProcessor:
 
         out = {"left_yaw": gl[0], "left_pitch": gl[1], "right_yaw": gr[0], "right_pitch": gr[1],
                "vergence": self.vergence, "conf_l": w["left"], "conf_r": w["right"]}
+        # squint / wide are almost always done with both eyes: blend each eye toward the
+        # confidence-weighted average, so an eye the camera sees badly (looking far to the
+        # side) follows the good one instead of doing its own thing
+        conf = {e: (w[e] + 0.05) for e in EYES}
+        avg = {}
+        for k in ("squint", "wide"):
+            num = sum(conf[e] * p[e][k] for e in EYES if e in p)
+            den = sum(conf[e] for e in EYES if e in p)
+            avg[k] = num / den if den > 0 else 0.0
+        link = lc.get("expression_link", 0.75)
         for e, s in (("left", "l"), ("right", "r")):
-            sq = float(np.clip(p.get(e, {}).get("squint", 0) * lc["squint_gain"], 0, 1))
-            wd = float(np.clip(p.get(e, {}).get("wide", 0) * lc["wide_gain"], 0, 1))
+            sq_raw = p.get(e, {}).get("squint", 0)
+            wd_raw = p.get(e, {}).get("wide", 0)
+            sq_raw += link * (avg["squint"] - sq_raw)
+            wd_raw += link * (avg["wide"] - wd_raw)
+            sq = float(np.clip(sq_raw * lc["squint_gain"], 0, 1))
+            wd = float(np.clip(wd_raw * lc["wide_gain"], 0, 1))
             if sq > wd:
                 wd = 0.0
             else:
@@ -297,10 +312,14 @@ def to_etvr(out, lc):
 
     def n(deg):
         return float(np.clip(g * math.tan(math.radians(max(-80, min(80, deg)))) / m, -1, 1))
+    # The EyeTrackVR module reads eye widening from the eyelid value going above 1
+    boost = lc.get("wide_lid_boost", 0.3)
+    lid_l = out["open_l"] + boost * out["wide_l"] if out["open_l"] > 0.95 else out["open_l"]
+    lid_r = out["open_r"] + boost * out["wide_r"] if out["open_r"] > 0.95 else out["open_r"]
     return {
         "EyeLeftX": sx * n(out["left_yaw"]), "EyeLeftY": sy * n(out["left_pitch"]),
         "EyeRightX": sx * n(out["right_yaw"]), "EyeRightY": sy * n(out["right_pitch"]),
-        "EyeLidLeft": out["open_l"], "EyeLidRight": out["open_r"],
+        "EyeLidLeft": lid_l, "EyeLidRight": lid_r,
         "EyeSquintLeft": out["squint_l"], "EyeSquintRight": out["squint_r"],
         **({"PupilDilation": 0.5 * (out["pupil_l"] + out["pupil_r"])} if "pupil_l" in out else {}),
     }
@@ -328,6 +347,35 @@ class LiveTracker:
         self._thread = None
         self._lock = threading.Lock()
         self.paused_output = False
+        self._last_snap = 0.0
+        self.snap_dir = models
+
+    def _snapshot(self, grays, raw, out):
+        """Writes live_snapshot.jpg + live_values.json once a second (for checking remotely)."""
+        try:
+            import cv2
+            tiles = []
+            for e in EYES:
+                g = grays.get(e)
+                img = cv2.cvtColor(g if g is not None else np.zeros((200, 200), np.uint8), cv2.COLOR_GRAY2BGR)
+                img = cv2.resize(img, (300, 300))
+                r = raw.get(e, {})
+                s = "l" if e == "left" else "r"
+                lines = [e, f"open {out.get('open_' + s, 0):.2f} (model {r.get('open', 0):.2f})",
+                         f"squint {out.get('squint_' + s, 0):.2f} wide {out.get('wide_' + s, 0):.2f}",
+                         f"gaze {r.get('yaw', 0):.0f},{r.get('pitch', 0):.0f}  pupil {out.get('pupil_' + s, 0):.2f}"]
+                for i, line in enumerate(lines):
+                    cv2.putText(img, line, (5, 18 + 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                tiles.append(img)
+            tmp = self.snap_dir / "live_snapshot.tmp.jpg"
+            cv2.imwrite(str(tmp), np.hstack(tiles))
+            os.replace(tmp, self.snap_dir / "live_snapshot.jpg")
+            vals = {"time": time.time(), "out": out, "raw": raw, "sent": to_etvr(out, self.lc)}
+            tmpj = self.snap_dir / "live_values.tmp.json"
+            tmpj.write_text(json.dumps(vals, indent=1), encoding="utf-8")
+            os.replace(tmpj, self.snap_dir / "live_values.json")
+        except Exception:
+            pass
 
     def start(self):
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -392,6 +440,9 @@ class LiveTracker:
             times = [x for x in times if t - x < 1.0]
             with self._lock:
                 self.state, self.raw, self.fps = out, raw, float(len(times))
+            if t - self._last_snap > 1.0:
+                self._last_snap = t
+                self._snapshot(grays, raw, out)
 
     def _send(self, out):
         vals = to_etvr(out, self.lc)

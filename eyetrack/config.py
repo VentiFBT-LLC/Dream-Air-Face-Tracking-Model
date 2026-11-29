@@ -71,6 +71,8 @@ DEFAULTS = {
         "fuse_eyes": True,           # combine both eyes into one confident gaze + vergence
         "invert_x": False,           # flip if the avatar looks left when you look right
         "invert_y": False,           # flip if the avatar looks down when you look up
+        "expression_link": 0.75,     # squint/wide: 0 = each eye on its own, 1 = always the same
+        "wide_lid_boost": 0.3,       # eye wide is sent as eyelid above 1 (EyeTrackVR module)
         "squint_gain": 1.0,
         "wide_gain": 1.0,
     },
