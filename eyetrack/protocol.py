@@ -141,8 +141,8 @@ def eyelid_block(rc, rng):
                           squint=1.0, target=tgt, brow_up=NAN, brow_down=NAN))
         items.append(hold("wide", "WIDEN your eyes while looking at the dot. Relax at the beep.", 1.0, 1.0,
                           wide=1.0, target=tgt, brow_up=NAN, brow_down=NAN))
-    # eyebrows (keep the eyes normally open)
-    for tgt in (c, (0.0, -gp)):
+    # eyebrows: off (the cameras barely see them; eye-wide does the job). Set rc["brow_prompts"] to bring back.
+    for tgt in ((c, (0.0, -gp)) if rc.get("brow_prompts") else ()):
         items.append(hold("brow_up", "RAISE your EYEBROWS, eyes normally open. Relax at the beep.", NAN, NAN,
                           wide=NAN, target=tgt, brow_up=1.0))
         items.append(hold("brow_down", "FROWN: pull your eyebrows DOWN and together. Relax at the beep.", NAN, NAN,
@@ -171,6 +171,8 @@ def eyelid_block(rc, rng):
              openness_l=NAN, openness_r=NAN, wide=NAN,
              ramps={"brow_up": [(0, 0.0), (0.5, 1.0), (1, 0.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
     ]
+    if not rc.get("brow_prompts"):
+        ramps = [r for r in ramps if r.phase != "slow_brow"]
     items += ramps
     items.append(Step(kind="eyelid", phase="blink_natural", duration=s + rc["blink_natural_s"], settle=s,
                       text="Blink normally a few times while looking at the dot.", target=c,
@@ -194,7 +196,7 @@ def build_protocol(rc, quick=False):
     block = eyelid_block(rc, rng)
     if quick:
         multi = ("squint", "wide", "brow_up", "brow_down")
-        keep = [next(b for b in block if b.phase == ph) for ph in multi]
+        keep = [next(b for b in block if b.phase == ph) for ph in multi if any(x.phase == ph for x in block)]
         block = [b for b in block if b.phase not in multi or b in keep]
     steps += block
     steps.append(Step(kind="message", phase="break", duration=3.0, record=False, text="Last part: a few more dots."))
@@ -220,7 +222,9 @@ NICE = {"grid": "looking around", "grid_check": "looking around", "pursuit": "fo
 def build_topup(rc, weak_phases):
     """A short session (about 2 minutes) that practises only what the model is still worst at."""
     rng = random.Random()
-    weak = [p for p in weak_phases if p in NICE] or ["grid", "squint", "wide"]
+    brows = {"brow_up", "brow_down", "slow_brow"}
+    weak = [p for p in weak_phases if p in NICE and (rc.get("brow_prompts") or p not in brows)] \
+        or ["grid", "squint", "wide"]
     names = ", ".join(dict.fromkeys(NICE[p] for p in weak))
     steps = [Step(kind="message", phase="intro", duration=6.0, record=False,
                   text=f"Top-up session: {names}. Move only your eyes.", say=f"Top up session. {names}.")]

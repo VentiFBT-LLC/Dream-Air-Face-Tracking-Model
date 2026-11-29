@@ -249,8 +249,7 @@ class App:
                  ("squint_l", "Left squint", 0, 1), ("squint_r", "Right squint", 0, 1),
                  ("wide_l", "Left wide", 0, 1), ("wide_r", "Right wide", 0, 1),
                  ("left_yaw", "Gaze left/right", -40, 40), ("left_pitch", "Gaze up/down", -35, 35),
-                 ("vergence", "Vergence °", -2, 8), ("pupil_l", "Pupil size", 0, 1),
-                 ("brow_up_l", "Brows up", 0, 1), ("brow_down_l", "Brows down", 0, 1)]
+                 ("vergence", "Vergence °", -2, 8), ("pupil_l", "Pupil size", 0, 1)]
         for i, (k, label, lo, hi) in enumerate(names):
             self.bars[k] = Bar(bars, label, i % 5, (i // 5) * 3, lo, hi,
                                "#80e080" if k.startswith("open") else "#5fb0ff")
@@ -378,9 +377,7 @@ class App:
         # bars along the bottom: open (green), squint (orange), wide (cyan), brows (magenta)
         items = [("open", state.get(f"open_{s}", 0), (80, 220, 80)),
                  ("squint", state.get(f"squint_{s}", 0), (255, 160, 40)),
-                 ("wide", state.get(f"wide_{s}", 0), (40, 220, 255)),
-                 ("brow+", state.get(f"brow_up_{s}", 0), (230, 80, 230)),
-                 ("brow-", state.get(f"brow_down_{s}", 0), (160, 80, 255))]
+                 ("wide", state.get(f"wide_{s}", 0), (40, 220, 255))]
         for i, (name, v, col) in enumerate(items):
             y = h - 12 - 16 * (len(items) - 1 - i)
             cv2.rectangle(img, (52, y - 9), (52 + int(110 * max(0, min(1, v))), y), col, -1)

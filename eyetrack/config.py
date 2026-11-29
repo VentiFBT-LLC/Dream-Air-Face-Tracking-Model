@@ -43,6 +43,7 @@ DEFAULTS = {
         "ramp_seconds": 8.0,
         "texture_width_px": 800,
         "voice": True,               # spoken prompts (Windows voice)
+        "brow_prompts": False,       # eyebrow prompts in recordings (off: cameras barely see brows)
         "seed": None,
     },
     "model": {
@@ -81,7 +82,7 @@ DEFAULTS = {
         "expression_link": 0.75,     # squint/wide: 0 = each eye on its own, 1 = always the same
         "wide_lid_boost": 0.3,       # eye wide is sent as eyelid above 1 (EyeTrackVR module)
         "brow_link": 0.6,
-        "brow_gain": 1.0,
+        "brow_gain": 0.0,            # eyebrows off: the cameras barely see them
         "auto_eyelids": True,        # keep adapting the "fully open" level while playing
         "auto_drift": False,         # slowly keep average gaze where it was after calibration
         "drift_max_deg": 3.0,

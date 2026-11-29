@@ -560,7 +560,8 @@ def train(args):
         no_model = not (out_dir / "model.onnx").exists()
         if improved and (now - last_export > every or done or no_model):
             scores = phase_scores(model, Xva, Yva, Eva, device) if len(Yva) else {}
-            weak = [p for p, v in sorted(scores.items(), key=lambda kv: -kv[1]) if v > 1.0 and p != "other"][:4]
+            skip = {"other", "brow_up", "brow_down", "slow_brow"}   # eyebrows are off
+            weak = [p for p, v in sorted(scores.items(), key=lambda kv: -kv[1]) if v > 1.0 and p not in skip][:4]
             export(model, out_dir, args.size, metrics,
                    {"train_images": int(len(Ytr)), "val_images": int(len(Yva)), "epoch": epoch,
                     "sessions": sorted(data.sessions), "play_images": int(len(Xu)),
