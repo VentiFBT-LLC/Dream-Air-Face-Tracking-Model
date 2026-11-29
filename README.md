@@ -8,10 +8,14 @@ and trains on **your** eyes.
 
 ## Install
 
-1. Download **DreamAirEyeTracking-windows.zip** from the newest release.
-2. Extract it to `E:\Claude Builds\` (you'll get `E:\Claude Builds\DreamAirEyeTracking\`).
-3. Run **DreamAirEyeTracking.exe**. If Windows SmartScreen warns, click **More info → Run anyway**
-   (the app isn't code-signed).
+**Build it on your PC (no GitHub minutes needed):** double-click **`Build App.bat`**.
+It downloads its own build tools into `build-tools\`, builds the app, self-tests it, and puts it in
+**`App\DreamAirEyeTracking.exe`**. Run it again after an update; your recordings and settings in `App\` are kept.
+
+**Or download a build:** get **DreamAirEyeTracking-windows.zip** from the newest GitHub release (built
+automatically when Actions minutes are available), extract it, and run **DreamAirEyeTracking.exe**.
+
+If Windows SmartScreen warns, click **More info → Run anyway** (the app isn't code-signed).
 
 ## Use
 
@@ -34,7 +38,7 @@ Options in the app:
 
 ## Where recordings go
 
-`data\sessions\<date_time>\` inside the app folder. Each session is roughly 0.2–0.5 GB.
+`App\data\sessions\<date_time>\` (inside the app folder). Each session is roughly 0.2–0.5 GB.
 
 ## For development
 

@@ -7,3 +7,6 @@ dist/
 data/
 config.json
 selftest_result.txt
+build-tools/
+App/
+build_log.txt
