@@ -1,6 +1,8 @@
 // Dream Air Eye Tracking -> VRCFaceTracking.
 // Receives finished eye values from the Dream Air Eye Tracking app over UDP (127.0.0.1:8890)
 // and hands them to VRCFT: gaze, eyelids, wide, squint, pupils, eyebrows.
+// It also receives Baballonia's mouth tracking (OSC on 127.0.0.1:8888, the same data the Babble
+// module uses), so this one module does eyes + mouth and nothing fights over the eyes.
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
@@ -21,13 +23,36 @@ public class DreamAirEyeModule : ExtTrackingModule
     readonly float[] _v = new float[NFloats];
     DateTime _last = DateTime.MinValue;
 
-    public override (bool SupportsEye, bool SupportsExpression) Supported => (true, false);
+    const int MouthPort = 8888;
+    UdpClient _mouthUdp;
+    Thread _mouthThread;
+    readonly Dictionary<UnifiedExpressions, float> _mouth = new();
+    DateTime _mouthLast = DateTime.MinValue;
+    bool _mouthOn;
+
+    public override (bool SupportsEye, bool SupportsExpression) Supported => (true, true);
 
     public override (bool eyeSuccess, bool expressionSuccess) Initialize(bool eyeAvailable, bool expressionAvailable)
     {
         ModuleInformation.Name = "Dream Air Eye Tracking";
+        if (expressionAvailable)
+        {
+            try
+            {
+                _mouthUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, MouthPort));
+                _mouthUdp.Client.ReceiveTimeout = 500;
+                _mouthOn = true;
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("Dream Air: mouth port {Port} busy ({Msg}); mouth not handled here", MouthPort, e.Message);
+            }
+        }
         if (!eyeAvailable)
+        {
+            if (_mouthOn) { StartMouth(); return (false, true); }
             return (false, false);
+        }
         try
         {
             _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, Port));
@@ -43,7 +68,94 @@ public class DreamAirEyeModule : ExtTrackingModule
         _thread = new Thread(Receive) { IsBackground = true, Name = "DreamAirReceive" };
         _thread.Start();
         Logger.LogInformation("Dream Air: listening on 127.0.0.1:{Port}", Port);
-        return (true, false);
+        if (_mouthOn) StartMouth();
+        return (true, _mouthOn);
+    }
+
+    // ------------------------------------------------------------------ mouth (Baballonia OSC)
+    static readonly Dictionary<string, UnifiedExpressions[]> Special = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["mouthFunnel"] = new[] { UnifiedExpressions.LipFunnelUpperLeft, UnifiedExpressions.LipFunnelUpperRight,
+                                  UnifiedExpressions.LipFunnelLowerLeft, UnifiedExpressions.LipFunnelLowerRight },
+        ["mouthPucker"] = new[] { UnifiedExpressions.LipPuckerUpperLeft, UnifiedExpressions.LipPuckerUpperRight,
+                                  UnifiedExpressions.LipPuckerLowerLeft, UnifiedExpressions.LipPuckerLowerRight },
+        ["mouthRollUpper"] = new[] { UnifiedExpressions.LipSuckUpperLeft, UnifiedExpressions.LipSuckUpperRight },
+        ["mouthRollLower"] = new[] { UnifiedExpressions.LipSuckLowerLeft, UnifiedExpressions.LipSuckLowerRight },
+        ["mouthLeft"] = new[] { UnifiedExpressions.MouthUpperLeft, UnifiedExpressions.MouthLowerLeft },
+        ["mouthRight"] = new[] { UnifiedExpressions.MouthUpperRight, UnifiedExpressions.MouthLowerRight },
+        ["mouthShrugUpper"] = new[] { UnifiedExpressions.MouthRaiserUpper },
+        ["mouthShrugLower"] = new[] { UnifiedExpressions.MouthRaiserLower },
+        ["mouthClose"] = new[] { UnifiedExpressions.MouthClosed },
+        ["mouthSmileLeft"] = new[] { UnifiedExpressions.MouthCornerPullLeft, UnifiedExpressions.MouthCornerSlantLeft },
+        ["mouthSmileRight"] = new[] { UnifiedExpressions.MouthCornerPullRight, UnifiedExpressions.MouthCornerSlantRight },
+    };
+
+    void StartMouth()
+    {
+        _mouthThread = new Thread(ReceiveMouth) { IsBackground = true, Name = "DreamAirMouth" };
+        _mouthThread.Start();
+        Logger.LogInformation("Dream Air: mouth from Baballonia on 127.0.0.1:{Port}", MouthPort);
+    }
+
+    void ReceiveMouth()
+    {
+        var any = new IPEndPoint(IPAddress.Any, 0);
+        while (_running || _mouthOn)
+        {
+            try { HandleOsc(_mouthUdp.Receive(ref any), 0); }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { break; }
+            catch (Exception) { }
+        }
+    }
+
+    static int Pad(int n) => (n + 4) & ~3;
+
+    static string ReadStr(byte[] d, int start, int end, out int next)
+    {
+        int i = start;
+        while (i < end && d[i] != 0) i++;
+        next = start + Pad(i - start);
+        return System.Text.Encoding.ASCII.GetString(d, start, i - start);
+    }
+
+    void HandleOsc(byte[] d, int depth)
+    {
+        if (d.Length < 8 || depth > 4) return;
+        if (d[0] == '#')   // "#bundle" + timetag + (size, element)...
+        {
+            int i = 16;
+            while (i + 4 <= d.Length)
+            {
+                int size = (d[i] << 24) | (d[i + 1] << 16) | (d[i + 2] << 8) | d[i + 3];
+                i += 4;
+                if (size <= 0 || i + size > d.Length) break;
+                var el = new byte[size];
+                Buffer.BlockCopy(d, i, el, 0, size);
+                HandleOsc(el, depth + 1);
+                i += size;
+            }
+            return;
+        }
+        string addr = ReadStr(d, 0, d.Length, out int p);
+        if (p >= d.Length) return;
+        string tags = ReadStr(d, p, d.Length, out p);
+        if (tags.Length < 2 || tags[1] != 'f' || p + 4 > d.Length) return;
+        float v = BitConverter.ToSingle(new[] { d[p + 3], d[p + 2], d[p + 1], d[p] }, 0);
+        string name = addr.Substring(addr.LastIndexOf('/') + 1);
+        if (name.Contains("Eye", StringComparison.OrdinalIgnoreCase)) return;  // eyes come from Dream Air
+        UnifiedExpressions[] targets = null;
+        if (!Special.TryGetValue(name, out targets) && name.Length > 0)
+        {
+            string pascal = char.ToUpperInvariant(name[0]) + name.Substring(1);
+            if (Enum.TryParse(pascal, out UnifiedExpressions ex)) targets = new[] { ex };
+        }
+        if (targets == null) return;
+        lock (_lock)
+        {
+            foreach (var t in targets) _mouth[t] = v;
+            _mouthLast = DateTime.UtcNow;
+        }
     }
 
     void Receive()
@@ -78,6 +190,15 @@ public class DreamAirEyeModule : ExtTrackingModule
             Array.Copy(_v, v, NFloats);
             fresh = (DateTime.UtcNow - _last).TotalSeconds < 1.0;
         }
+        if (_mouthOn)
+        {
+            lock (_lock)
+            {
+                if ((DateTime.UtcNow - _mouthLast).TotalSeconds < 1.0)
+                    foreach (var kv in _mouth)
+                        UnifiedTracking.Data.Shapes[(int)kv.Key].Weight = kv.Value;
+            }
+        }
         if (fresh)
         {
             var eye = UnifiedTracking.Data.Eye;
@@ -108,7 +229,10 @@ public class DreamAirEyeModule : ExtTrackingModule
     public override void Teardown()
     {
         _running = false;
+        _mouthOn = false;
         try { _udp?.Close(); } catch { }
+        try { _mouthUdp?.Close(); } catch { }
         _thread?.Join(1000);
+        _mouthThread?.Join(1000);
     }
 }

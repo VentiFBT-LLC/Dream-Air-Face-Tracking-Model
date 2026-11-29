@@ -21,6 +21,8 @@ If Windows SmartScreen warns, click **More info → Run anyway**.
      eyebrows). Close VRCFaceTracking before building, restart it after. If it doesn't appear, use
      Module Registry → Install Module from .zip → `App\DreamAirVRCFTModule.zip`.
    - Once it works, uninstall the EyeTrackVR (ETVR) module so they don't compete for the eyes.
+   - The module also takes **Baballonia's mouth** (OSC port 8888), so disable/uninstall the Babble
+     module; keep Baballonia itself running with its normal OSC output.
    - Remove/disable SRanibro's VRCFT module, so two things don't send eyes.
    - Mouth: keep using Baballonia with the Babble module as before.
 
