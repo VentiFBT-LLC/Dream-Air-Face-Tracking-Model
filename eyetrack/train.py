@@ -489,10 +489,12 @@ def train(args):
                 iu = rng.integers(0, len(Xu), size=args.batch_size // 2)
                 xu = torch.from_numpy(Xu[iu]).to(device).float().unsqueeze(1) / 255.0
                 eu = torch.from_numpy(Eu[iu]).to(device)
+                xa = to_net(augment(xu, args.aug * 0.3), eu)   # (augment outside autocast: plain floats)
+                xs = to_net(augment(xu, args.aug), eu)
                 with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                    ta = [o.float() for o in model(to_net(augment(xu, args.aug * 0.3), eu))]
+                    ta = [o.float() for o in model(xa)]
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                    sb = [o.float() for o in model(to_net(augment(xu, args.aug), eu))]
+                    sb = [o.float() for o in model(xs)]
                 lc = 10.0 * F.smooth_l1_loss(sb[0], ta[0], beta=0.05)
                 for k in (2, 3, 4, 5, 6):
                     lc = lc + 2.0 * F.smooth_l1_loss(sb[k], ta[k], beta=0.1)
