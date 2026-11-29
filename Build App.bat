@@ -16,7 +16,8 @@ set "VPY=%VENV%\Scripts\python.exe"
 
 title Building Dream Air Eye Tracking
 echo.
-echo  Building Dream Air Eye Tracking. First time takes about 5-10 minutes.
+echo  Building Dream Air Eye Tracking. First time takes about 10-20 minutes
+echo  (it downloads about 3 GB of GPU training tools once).
 echo  Details are written to build_log.txt
 echo.
 if not exist "%TOOLS%" mkdir "%TOOLS%"
@@ -24,7 +25,7 @@ echo Build started %date% %time% > "%LOG%"
 
 rem ---------------------------------------------------------------- 1. Python
 if exist "%VPY%" goto have_venv
-echo  [1/4] Getting the build tools (Python %PYVER%)...
+echo  [1/5] Getting the build tools (Python %PYVER%)...
 if exist "%PRIVPY%" goto make_venv
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/%PYVER%/python-%PYVER%-amd64.exe' -OutFile '%TOOLS%\python-installer.exe'" >> "%LOG%" 2>&1
 if not exist "%TOOLS%\python-installer.exe" (
@@ -62,7 +63,7 @@ if errorlevel 1 (
 )
 
 rem ---------------------------------------------------------------- 2. libraries
-echo  [2/4] Installing libraries...
+echo  [2/5] Installing libraries...
 "%VPY%" -m pip install --upgrade pip >> "%LOG%" 2>&1
 "%VPY%" -m pip install -r "%ROOT%requirements.txt" pyinstaller >> "%LOG%" 2>&1
 if errorlevel 1 (
@@ -70,17 +71,29 @@ if errorlevel 1 (
     goto failed
 )
 
-rem ---------------------------------------------------------------- 3. build
-echo  [3/4] Building the app...
+rem ---------------------------------------------------------------- 3. training tools (GPU)
+echo  [3/5] Installing the training tools (PyTorch for your NVIDIA GPU)...
+"%VPY%" -c "import torch, onnx; assert torch.cuda.is_available()" >> "%LOG%" 2>&1
+if not errorlevel 1 goto have_torch
+"%VPY%" -m pip install torch --index-url https://download.pytorch.org/whl/cu128 >> "%LOG%" 2>&1
+"%VPY%" -m pip install onnx >> "%LOG%" 2>&1
+:have_torch
+set "TRAIN_OK=no"
+"%VPY%" -m eyetrack.selftest_train >> "%LOG%" 2>&1
+if not errorlevel 1 set "TRAIN_OK=yes"
+if "%TRAIN_OK%"=="no" echo  Note: the training test failed (the app still works). Send build_log.txt to Claude.
+
+rem ---------------------------------------------------------------- 4. build
+echo  [4/5] Building the app...
 if exist "%TOOLS%\dist" rmdir /s /q "%TOOLS%\dist"
-"%VPY%" -m PyInstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --hidden-import PIL._tkinter_finder --distpath "%TOOLS%\dist" --workpath "%TOOLS%\work" --specpath "%TOOLS%" "%ROOT%app.py" >> "%LOG%" 2>&1
+"%VPY%" -m PyInstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --collect-all onnxruntime --hidden-import PIL._tkinter_finder --exclude-module torch --exclude-module onnx --distpath "%TOOLS%\dist" --workpath "%TOOLS%\work" --specpath "%TOOLS%" "%ROOT%app.py" >> "%LOG%" 2>&1
 if not exist "%TOOLS%\dist\DreamAirEyeTracking\DreamAirEyeTracking.exe" (
     echo  The build failed. See build_log.txt
     goto failed
 )
 
-rem ---------------------------------------------------------------- 4. self-test
-echo  [4/4] Testing the app (a window opens for about 15 seconds)...
+rem ---------------------------------------------------------------- 5. self-test
+echo  [5/5] Testing the app (a window opens for about 15 seconds)...
 set "BUILT=%TOOLS%\dist\DreamAirEyeTracking"
 if exist "%BUILT%\selftest_result.txt" del "%BUILT%\selftest_result.txt"
 start "" /wait "%BUILT%\DreamAirEyeTracking.exe" --selftest
@@ -108,6 +121,8 @@ echo Build finished %date% %time% >> "%LOG%"
 echo.
 echo  ============================================================
 echo   Done!  Your app is:  App\DreamAirEyeTracking.exe
+if "%TRAIN_OK%"=="yes" echo   Training tools: OK
+if "%TRAIN_OK%"=="no"  echo   Training tools: NOT working - send build_log.txt to Claude
 echo  ============================================================
 echo.
 explorer "%ROOT%App"

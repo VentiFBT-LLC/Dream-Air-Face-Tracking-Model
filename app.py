@@ -1,10 +1,14 @@
-"""Dream Air Eye Tracking: the desktop app (built into EyeTracking.exe).
+"""Dream Air Eye Tracking: the desktop app (built into DreamAirEyeTracking.exe).
 
-Shows both eye cameras from SRanibro with live fps, and records training
-sessions with one button. Run from source with:  python app.py
+Tabs:
+  Record  record labelled calibration sessions (prompts in VR)
+  Train   train your personal eye model on the GPU (can keep training while you record)
+  Live    run the model and send eye tracking to VRCFT; quick calibration
+Run from source with:  python app.py
 """
 import argparse
 import io
+import json
 import os
 import queue
 import subprocess
@@ -14,27 +18,40 @@ import threading
 import time
 import traceback
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 
 from PIL import Image, ImageTk
 
 from eyetrack import __version__
-from eyetrack.config import CONFIG_PATH, ensure_config_file, load_config, resolve_path
+from eyetrack.config import CONFIG_PATH, PROJECT_ROOT, ensure_config_file, load_config, resolve_path
+from eyetrack.eyecheck import EyeVisibility
 from eyetrack.inspect_session import summarize
 from eyetrack.mjpeg import LatestFrameReader, decode_gray
-from eyetrack.overlay import SteamVRDisplay
-from eyetrack.recorder import run_session
+from eyetrack.overlay import Renderer, SteamVRDisplay
+from eyetrack.recorder import make_geometry, run_session
 
-PREVIEW_H = 220
+PREVIEW_H = 200
 LOG_PATH = resolve_path("app_log.txt")  # next to the app, so problems can be checked remotely
 TICK_MS = 33
 
-HELP_TEXT = (
-    "1. Start SteamVR and SRanibro.\n"
-    "2. In SRanibro: Settings > Output > tick 'Enable HTTP output' "
-    "(leave 'Camera streaming only' off).\n"
-    "3. Both eyes should appear below. Then press Record session and put the headset on.\n"
-    "Record 4-6 sessions, taking the headset off and back on between each."
+# The training tools (PyTorch) live in build-tools\venv next to the App folder; the .exe starts them.
+SOURCE_ROOT = PROJECT_ROOT.parent if getattr(sys, "frozen", False) else PROJECT_ROOT
+
+HELP_RECORD = (
+    "1. SteamVR and SRanibro running, SRanibro: Settings > Output > 'Enable HTTP output' ticked.\n"
+    "2. Put the headset on and check that you can see your eyes above.\n"
+    "3. Press Record and follow the prompts. Record 3-5 sessions; take the headset off and on between them."
+)
+HELP_TRAIN = (
+    "Trains your own eye model on your GPU from all recorded sessions. Each round shows how far off it is "
+    "on a recording it didn't learn from. Tick 'Keep training' to have it pick up new recordings "
+    "automatically (record and train at the same time)."
+)
+HELP_LIVE = (
+    "Sends your eye tracking to VRCFaceTracking (EyeTrackVR module, port 8889). Press Quick calibrate each "
+    "time you put the headset on (15 seconds). If live tracking is running while training, it switches to "
+    "each improved model automatically."
 )
 
 
@@ -54,7 +71,7 @@ class QueueWriter(io.TextIOBase):
 
 
 class WindowPromptDisplay:
-    """Shows the recording prompts in a window instead of VR. Safe to call from the recording thread."""
+    """Shows the prompts in a window instead of VR. Safe to call from a worker thread."""
 
     def __init__(self, app):
         self.app = app
@@ -69,6 +86,30 @@ class WindowPromptDisplay:
         self.app.prompt_close = True
 
 
+class Bar:
+    """A labelled horizontal bar on a canvas."""
+
+    def __init__(self, parent, label, row, col=0, lo=0.0, hi=1.0, color="#5fb0ff"):
+        ttk.Label(parent, text=label, width=14).grid(row=row, column=col, sticky="w", padx=4)
+        self.c = tk.Canvas(parent, width=180, height=14, bg="#202020", highlightthickness=0)
+        self.c.grid(row=row, column=col + 1, padx=4, pady=1)
+        self.lo, self.hi = lo, hi
+        mid = 0 if lo >= 0 else 180 * (-lo) / (hi - lo)
+        self.mid = mid
+        self.rect = self.c.create_rectangle(mid, 2, mid, 12, fill=color, width=0)
+        self.txt = ttk.Label(parent, text="", width=6)
+        self.txt.grid(row=row, column=col + 2, sticky="w")
+
+    def set(self, v):
+        if v is None:
+            self.c.coords(self.rect, self.mid, 2, self.mid, 12)
+            self.txt.configure(text="")
+            return
+        x = 180 * (min(max(v, self.lo), self.hi) - self.lo) / (self.hi - self.lo)
+        self.c.coords(self.rect, min(x, self.mid), 2, max(x, self.mid), 12)
+        self.txt.configure(text=f"{v:.2f}" if abs(self.hi) <= 1.5 else f"{v:.0f}")
+
+
 class App:
     def __init__(self, root, cfg, selftest=False):
         self.root = root
@@ -76,13 +117,16 @@ class App:
         self.selftest = selftest
         self.log_q = queue.Queue()
         self.stop_event = threading.Event()
-        self.recording = False
-        self.record_thread = None
+        self.busy = None            # "record" / "calibrate" while one of them owns the VR panel
+        self.worker = None
         self.last_folder = None
         self.prompt_image = None
         self.prompt_close = False
         self.prompt_win = None
         self.preview_updates = 0
+        self.train_proc = None
+        self.live = None
+        self.vis = EyeVisibility()
 
         s = cfg["stream"]
         self.readers = {
@@ -90,19 +134,20 @@ class App:
             "right": LatestFrameReader(s["right_url"], "right", s["timeout_s"], s["reconnect_delay_s"]).start(),
         }
         self.shown_seq = {"left": 0, "right": 0}
+        self.models_dir = resolve_path(cfg["model"]["models_dir"])
+        self.data_dir = resolve_path(cfg["recorder"]["data_dir"])
         self._build_ui()
         self.root.after(TICK_MS, self._tick)
+        self.root.after(1000, self._slow_tick)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         r = self.root
         r.title(f"Dream Air Eye Tracking  v{__version__}")
-        r.minsize(600, 500)
-        r.geometry("820x760")
+        r.minsize(640, 600)
+        r.geometry("860x860")
         r.protocol("WM_DELETE_WINDOW", self.on_close)
         pad = {"padx": 8, "pady": 4}
-
-        ttk.Label(r, text=HELP_TEXT, justify="left", wraplength=740).pack(anchor="w", **pad)
 
         cams = ttk.Frame(r)
         cams.pack(fill="x", **pad)
@@ -116,49 +161,127 @@ class App:
             st = tk.Label(f, text="waiting...", fg="#b0b0b0")
             st.pack(pady=(0, 4))
             self.cam_labels[eye], self.cam_status[eye] = lbl, st
-
-        ctl = ttk.LabelFrame(r, text="Record a training session")
-        ctl.pack(fill="x", **pad)
-        self.quick_var = tk.BooleanVar(value=False)
+        side = ttk.Frame(cams)
+        side.grid(row=0, column=2, padx=6, sticky="nw")
         self.monitor_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(ctl, text="Quick test (about 1.5 minutes)", variable=self.quick_var).grid(
-            row=0, column=0, sticky="w", padx=6, pady=2)
-        ttk.Checkbutton(ctl, text="Show prompts on the monitor instead of in VR", variable=self.monitor_var).grid(
-            row=0, column=1, sticky="w", padx=6, pady=2)
-        ttk.Label(ctl, text="Note (optional):").grid(row=1, column=0, sticky="w", padx=6)
-        self.note_var = tk.StringVar()
-        ttk.Entry(ctl, textvariable=self.note_var, width=50).grid(row=1, column=1, sticky="we", padx=6, pady=2)
-        self.rec_btn = ttk.Button(ctl, text="Record session", command=self.toggle_record)
-        self.rec_btn.grid(row=2, column=0, sticky="w", padx=6, pady=6)
-        self.rec_state = ttk.Label(ctl, text="")
-        self.rec_state.grid(row=2, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(side, text="Show prompts on the monitor\ninstead of in VR (testing)",
+                        variable=self.monitor_var).pack(anchor="w", pady=2)
+        self.eye_warn = tk.Label(side, text="", fg="#ff8080", wraplength=220, justify="left")
+        self.eye_warn.pack(anchor="w", pady=6)
+
+        nb = ttk.Notebook(r)
+        nb.pack(fill="x", **pad)
+        self._build_record_tab(nb)
+        self._build_train_tab(nb)
+        self._build_live_tab(nb)
+        self.nb = nb
 
         btns = ttk.Frame(r)
         btns.pack(fill="x", **pad)
-        ttk.Button(btns, text="Open recordings folder", command=self.open_recordings).pack(side="left", padx=4)
-        ttk.Button(btns, text="Open last sample frames", command=self.open_contact_sheet).pack(side="left", padx=4)
+        ttk.Button(btns, text="Open recordings folder", command=lambda: self._open_dir(self.data_dir)).pack(side="left", padx=4)
+        ttk.Button(btns, text="Open models folder", command=lambda: self._open_dir(self.models_dir)).pack(side="left", padx=4)
         ttk.Button(btns, text="Settings", command=self.open_settings).pack(side="left", padx=4)
 
         logf = ttk.LabelFrame(r, text="Log")
         logf.pack(fill="both", expand=True, **pad)
-        self.log_box = tk.Text(logf, height=10, wrap="word", state="disabled", bg="#151515", fg="#d8d8d8")
+        self.log_box = tk.Text(logf, height=8, wrap="word", state="disabled", bg="#151515", fg="#d8d8d8")
         sb = ttk.Scrollbar(logf, command=self.log_box.yview)
         self.log_box.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.log_box.pack(fill="both", expand=True)
 
+    def _build_record_tab(self, nb):
+        t = ttk.Frame(nb)
+        nb.add(t, text="  1. Record  ")
+        ttk.Label(t, text=HELP_RECORD, justify="left", wraplength=780).grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        self.quick_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(t, text="Quick test (about 1.5 minutes)", variable=self.quick_var).grid(
+            row=1, column=0, sticky="w", padx=6, pady=2)
+        ttk.Label(t, text="Note (optional):").grid(row=2, column=0, sticky="w", padx=6)
+        self.note_var = tk.StringVar()
+        ttk.Entry(t, textvariable=self.note_var, width=50).grid(row=2, column=1, sticky="we", padx=6, pady=2)
+        self.rec_btn = ttk.Button(t, text="Record session", command=self.toggle_record)
+        self.rec_btn.grid(row=3, column=0, sticky="w", padx=6, pady=6)
+        self.rec_state = ttk.Label(t, text="")
+        self.rec_state.grid(row=3, column=1, sticky="w", padx=6)
+        ttk.Button(t, text="Open last sample frames", command=self.open_contact_sheet).grid(
+            row=4, column=0, sticky="w", padx=6, pady=2)
+        self.sessions_lbl = ttk.Label(t, text="")
+        self.sessions_lbl.grid(row=4, column=1, sticky="w", padx=6)
+
+    def _build_train_tab(self, nb):
+        t = ttk.Frame(nb)
+        nb.add(t, text="  2. Train  ")
+        ttk.Label(t, text=HELP_TRAIN, justify="left", wraplength=780).grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        self.watch_var = tk.BooleanVar(value=True)
+        self.fresh_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(t, text="Keep training (picks up new recordings automatically)",
+                        variable=self.watch_var).grid(row=1, column=0, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(t, text="Start from scratch (forget the previous model)",
+                        variable=self.fresh_var).grid(row=2, column=0, columnspan=2, sticky="w", padx=6)
+        self.train_btn = ttk.Button(t, text="Start training", command=self.toggle_train)
+        self.train_btn.grid(row=3, column=0, sticky="w", padx=6, pady=6)
+        self.train_state = ttk.Label(t, text="Not running.", wraplength=620, justify="left")
+        self.train_state.grid(row=3, column=1, sticky="w", padx=6)
+        self.model_lbl = ttk.Label(t, text="", wraplength=780, justify="left")
+        self.model_lbl.grid(row=4, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+
+    def _build_live_tab(self, nb):
+        t = ttk.Frame(nb)
+        nb.add(t, text="  3. Live  ")
+        ttk.Label(t, text=HELP_LIVE, justify="left", wraplength=780).grid(row=0, column=0, columnspan=6, sticky="w", padx=6, pady=4)
+        self.live_btn = ttk.Button(t, text="Start live tracking", command=self.toggle_live)
+        self.live_btn.grid(row=1, column=0, sticky="w", padx=6, pady=4)
+        self.cal_btn = ttk.Button(t, text="Quick calibrate (15 s)", command=self.start_calibrate)
+        self.cal_btn.grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        self.live_state = ttk.Label(t, text="Not running.")
+        self.live_state.grid(row=1, column=2, columnspan=4, sticky="w", padx=6)
+        bars = ttk.Frame(t)
+        bars.grid(row=2, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        self.bars = {}
+        names = [("open_l", "Left open", 0, 1), ("open_r", "Right open", 0, 1),
+                 ("squint_l", "Left squint", 0, 1), ("squint_r", "Right squint", 0, 1),
+                 ("wide_l", "Left wide", 0, 1), ("wide_r", "Right wide", 0, 1),
+                 ("left_yaw", "Gaze left/right", -40, 40), ("left_pitch", "Gaze up/down", -35, 35),
+                 ("vergence", "Vergence °", -2, 8)]
+        for i, (k, label, lo, hi) in enumerate(names):
+            self.bars[k] = Bar(bars, label, i % 5, (i // 5) * 3, lo, hi,
+                               "#80e080" if k.startswith("open") else "#5fb0ff")
+        self.gaze_c = tk.Canvas(t, width=170, height=140, bg="#151515", highlightthickness=0)
+        self.gaze_c.grid(row=2, column=3, padx=8, pady=4, sticky="n")
+        self.gaze_c.create_line(85, 0, 85, 140, fill="#333")
+        self.gaze_c.create_line(0, 70, 170, 70, fill="#333")
+        self.dot_l = self.gaze_c.create_oval(0, 0, 0, 0, fill="#ff7070", width=0)
+        self.dot_r = self.gaze_c.create_oval(0, 0, 0, 0, fill="#70a0ff", width=0)
+
     def log(self, msg):
         self.log_q.put(str(msg) + "\n")
 
-    # ------------------------------------------------------------------ loop
+    # ------------------------------------------------------------------ loops
     def _tick(self):
         self._drain_log()
         self._update_previews()
         self._update_prompt_window()
-        if not self.recording and str(self.rec_btn["text"]) != "Record session":
-            self.rec_btn.configure(text="Record session")
-            self.rec_state.configure(text="Finished." if self.last_folder else "")
+        if self.busy is None:
+            if str(self.rec_btn["text"]) != "Record session":
+                self.rec_btn.configure(text="Record session")
+                self.rec_state.configure(text="Finished." if self.last_folder else "")
+            if str(self.cal_btn["text"]) != "Quick calibrate (15 s)":
+                self.cal_btn.configure(text="Quick calibrate (15 s)")
+        self._update_live_view()
         self.root.after(TICK_MS, self._tick)
+
+    def _slow_tick(self):
+        try:
+            self._update_train_view()
+            n = len([p for p in self.data_dir.iterdir() if (p / "labels.csv").exists()]) if self.data_dir.exists() else 0
+            self.sessions_lbl.configure(text=f"{n} session(s) recorded so far.")
+            st = self.vis.status()
+            warn = [f"{e.capitalize()}: {', '.join(i)}" for e, i in sorted(st.items()) if i]
+            self.eye_warn.configure(text=("No eye visible!\n" + "\n".join(warn)) if warn else "")
+        except Exception:
+            pass
+        self.root.after(1000, self._slow_tick)
 
     def _drain_log(self):
         chunks = []
@@ -175,6 +298,9 @@ class App:
                 pass
             self.log_box.configure(state="normal")
             self.log_box.insert("end", "".join(chunks))
+            # keep the box from growing forever
+            if int(self.log_box.index("end-1c").split(".")[0]) > 2000:
+                self.log_box.delete("1.0", "500.0")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
 
@@ -188,6 +314,7 @@ class App:
                 continue
             fps = reader.fps()
             st.configure(text=f"{fps:5.0f} fps", fg="#80ff80" if fps >= 30 else "#ffd060")
+            self.vis.feed(eye, jpeg)
             if seq == self.shown_seq[eye]:
                 continue
             self.shown_seq[eye] = seq
@@ -216,58 +343,219 @@ class App:
         self.prompt_image = None
         if self.prompt_win is None:
             self.prompt_win = tk.Toplevel(self.root)
-            self.prompt_win.title("Recording prompts (preview)")
+            self.prompt_win.title("Prompts (preview)")
             self.prompt_win.protocol("WM_DELETE_WINDOW", self.stop_event.set)
-            self.prompt_label = tk.Label(self.prompt_win, bg="#5a5a5a")
+            self.prompt_label = tk.Label(self.prompt_win, bg="#000000")
             self.prompt_label.pack()
         bg = Image.new("RGBA", img.size, (0, 0, 0, 255))
-        shown = Image.alpha_composite(bg, img).convert("RGB")
+        shown = Image.alpha_composite(bg, img.convert("RGBA")).convert("RGB")
         shown.thumbnail((700, 700))
         tk_img = ImageTk.PhotoImage(shown)
         self.prompt_label.configure(image=tk_img)
         self.prompt_label.image = tk_img
 
-    # ------------------------------------------------------------------ actions
+    def _update_live_view(self):
+        if self.live is None:
+            return
+        state, raw, fps = self.live.snapshot()
+        if not self.live.predictor.ready:
+            self.live_state.configure(text="Waiting for a trained model (Train tab)...")
+            return
+        port = self.cfg["live"]["osc_port"]
+        self.live_state.configure(text=f"Running at {fps:.0f} Hz, sending to VRCFT (port {port}).")
+        for k, b in self.bars.items():
+            b.set(state.get(k))
+
+        def place(dot, yaw, pitch):
+            if yaw is None:
+                return
+            x = 85 + 85 * max(-1, min(1, yaw / 40))
+            y = 70 - 70 * max(-1, min(1, pitch / 35))
+            self.gaze_c.coords(dot, x - 5, y - 5, x + 5, y + 5)
+        place(self.dot_l, state.get("left_yaw"), state.get("left_pitch"))
+        place(self.dot_r, state.get("right_yaw"), state.get("right_pitch"))
+
+    def _update_train_view(self):
+        running = self.train_proc is not None and self.train_proc.poll() is None
+        if not running and self.train_proc is not None:
+            self.train_proc = None
+        self.train_btn.configure(text="Stop training" if running else "Start training")
+        sp = self.models_dir / "train_status.json"
+        if running and sp.exists():
+            try:
+                st = json.loads(sp.read_text(encoding="utf-8"))
+                self.train_state.configure(text=st.get("message", ""))
+            except (OSError, ValueError):
+                pass
+        elif not running:
+            self.train_state.configure(text="Not running.")
+        mp = self.models_dir / "model_meta.json"
+        if mp.exists():
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                from_m = m.get("metrics") or {}
+                parts = [f"Current model: saved {m.get('exported', '?')}, {m.get('train_images', '?')} training images."]
+                if from_m.get("gaze_err_deg") is not None:
+                    parts.append(f"Gaze error {from_m['gaze_err_deg']:.2f}° (Quest Pro is roughly 1.5-2°).")
+                if from_m.get("blink_accuracy") is not None:
+                    parts.append(f"Open/closed right {from_m['blink_accuracy'] * 100:.0f}% of the time.")
+                self.model_lbl.configure(text=" ".join(parts))
+            except (OSError, ValueError):
+                pass
+        else:
+            self.model_lbl.configure(text="No model trained yet.")
+
+    # ------------------------------------------------------------------ record
+    def _display_factory(self):
+        if self.monitor_var.get():
+            return lambda geo: WindowPromptDisplay(self)
+        return SteamVRDisplay
+
     def toggle_record(self):
-        if self.recording:
+        if self.busy == "record":
             self.stop_event.set()
             self.rec_state.configure(text="Stopping...")
+            return
+        if self.busy:
+            self.log("Wait for the calibration to finish first.")
             return
         self.start_recording(self.quick_var.get(), self.monitor_var.get(), self.note_var.get())
 
     def start_recording(self, quick, on_monitor, note, max_seconds=None):
         self.stop_event.clear()
-        self.recording = True
+        self.busy = "record"
         self.rec_btn.configure(text="Stop")
         self.rec_state.configure(text="Recording... put the headset on." if not on_monitor else "Recording...")
-        self.record_thread = threading.Thread(target=self._record_worker,
-                                              args=(quick, on_monitor, note, max_seconds), daemon=True)
-        self.record_thread.start()
+        factory = (lambda geo: WindowPromptDisplay(self)) if on_monitor else SteamVRDisplay
+        self.worker = threading.Thread(target=self._record_worker,
+                                       args=(quick, factory, note, max_seconds), daemon=True)
+        self.worker.start()
 
-    def _record_worker(self, quick, on_monitor, note, max_seconds):
+    def _record_worker(self, quick, factory, note, max_seconds):
         try:
-            cfg = self.cfg
-            factory = (lambda geo: WindowPromptDisplay(self)) if on_monitor else SteamVRDisplay
-            folder = run_session(cfg, (self.readers["left"], self.readers["right"]), factory, quick=quick,
-                                 note=note, stop_event=self.stop_event, log=self.log, max_seconds=max_seconds)
+            folder = run_session(self.cfg, (self.readers["left"], self.readers["right"]), factory, quick=quick,
+                                 note=note, ipd=self.cfg["model"]["ipd_mm"], stop_event=self.stop_event,
+                                 log=self.log, max_seconds=max_seconds)
             if folder:
                 self.last_folder = folder
                 summarize(folder, log=self.log)
         except Exception:
             self.log(traceback.format_exc())
         finally:
-            self.recording = False
+            self.busy = None
 
-    def open_recordings(self):
-        folder = resolve_path(self.cfg["recorder"]["data_dir"])
-        folder.mkdir(parents=True, exist_ok=True)
-        _open_path(folder)
+    # ------------------------------------------------------------------ train
+    def _trainer_cmd(self):
+        if getattr(sys, "frozen", False):
+            py = SOURCE_ROOT / "build-tools" / "venv" / "Scripts" / "python.exe"
+            if not py.exists():
+                return None
+            py = str(py)
+        else:
+            py = sys.executable
+        return [py, "-u", "-m", "eyetrack.train", "--data", str(self.data_dir), "--out", str(self.models_dir)]
 
+    def toggle_train(self):
+        if self.train_proc is not None and self.train_proc.poll() is None:
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            (self.models_dir / "stop_training").write_text("stop", encoding="utf-8")
+            self.log("Stopping training after this round...")
+            return
+        cmd = self._trainer_cmd()
+        if cmd is None:
+            self.log("The training tools aren't installed. Run 'Build App.bat' again (it installs them).")
+            return
+        if self.watch_var.get():
+            cmd.append("--watch")
+        if self.fresh_var.get():
+            cmd.append("--fresh")
+            self.fresh_var.set(False)
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        try:
+            self.train_proc = subprocess.Popen(cmd, cwd=str(SOURCE_ROOT), stdout=subprocess.PIPE,
+                                               stderr=subprocess.STDOUT, env=env, creationflags=flags,
+                                               text=True, encoding="utf-8", errors="replace", bufsize=1)
+        except OSError as exc:
+            self.log(f"Couldn't start training: {exc}")
+            return
+        self.log("Training started.")
+        threading.Thread(target=self._pipe_log, args=(self.train_proc,), daemon=True).start()
+
+    def _pipe_log(self, proc):
+        for line in proc.stdout:
+            self.log("[train] " + line.rstrip())
+        proc.wait()
+        self.log(f"[train] stopped (code {proc.returncode}).")
+
+    # ------------------------------------------------------------------ live
+    def toggle_live(self):
+        if self.live is not None:
+            self.live.stop()
+            self.live = None
+            self.live_btn.configure(text="Start live tracking")
+            self.live_state.configure(text="Not running.")
+            for b in self.bars.values():
+                b.set(None)
+            return
+        try:
+            from eyetrack.live import LiveTracker
+            self.live = LiveTracker(self.cfg, (self.readers["left"], self.readers["right"]), log=self.log).start()
+        except Exception:
+            self.log(traceback.format_exc())
+            self.live = None
+            return
+        self.live_btn.configure(text="Stop live tracking")
+        self.log("Live tracking started. In VRCFT, use the EyeTrackVR module (and turn off SRanibro's module).")
+
+    def start_calibrate(self):
+        if self.busy == "calibrate":
+            self.stop_event.set()
+            return
+        if self.busy:
+            self.log("Wait for the recording to finish first.")
+            return
+        if self.live is None:
+            self.toggle_live()
+            if self.live is None:
+                return
+        if not self.live.predictor.ready:
+            self.log("No trained model yet. Record a session and train first.")
+            return
+        self.stop_event.clear()
+        self.busy = "calibrate"
+        self.cal_btn.configure(text="Cancel calibration")
+        factory = self._display_factory()
+        self.worker = threading.Thread(target=self._calib_worker, args=(factory,), daemon=True)
+        self.worker.start()
+
+    def _calib_worker(self, factory):
+        display = None
+        try:
+            geo = make_geometry(self.cfg["recorder"])
+            display = factory(geo)
+            self.live.quick_calibrate(display, Renderer(geo), log=self.log, stop_event=self.stop_event)
+        except Exception:
+            self.log(traceback.format_exc())
+        finally:
+            if display is not None:
+                try:
+                    display.close()
+                except Exception:
+                    pass
+            self.busy = None
+
+    # ------------------------------------------------------------------ misc
     def open_contact_sheet(self):
         if self.last_folder and (self.last_folder / "contact_sheet.jpg").exists():
             _open_path(self.last_folder / "contact_sheet.jpg")
         else:
             self.log("No session recorded yet in this run. Use 'Open recordings folder' for older ones.")
+
+    def _open_dir(self, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        _open_path(folder)
 
     def open_settings(self):
         path = ensure_config_file()
@@ -279,8 +567,16 @@ class App:
 
     def on_close(self):
         self.stop_event.set()
-        if self.record_thread and self.record_thread.is_alive():
-            self.record_thread.join(timeout=5)
+        if self.worker and self.worker.is_alive():
+            self.worker.join(timeout=5)
+        if self.live is not None:
+            self.live.stop()
+        if self.train_proc is not None and self.train_proc.poll() is None:
+            try:
+                (self.models_dir / "stop_training").write_text("stop", encoding="utf-8")
+                self.train_proc.wait(timeout=20)
+            except Exception:
+                self.train_proc.kill()
         for reader in self.readers.values():
             reader.stop()
         self.root.destroy()
@@ -293,9 +589,9 @@ def _open_path(path):
         subprocess.Popen(["xdg-open", str(path)])
 
 
-# ---------------------------------------------------------------------- self-test (used by the automatic build)
+# ---------------------------------------------------------------------- self-test (used by Build App.bat)
 def run_selftest(root, app, result_path):
-    """Checks the stream preview and a short recording against the built-in fake stream."""
+    """Checks the stream preview, a short recording, live-tracking parts and the training tools."""
     checks = {}
     done = []
 
@@ -303,14 +599,14 @@ def run_selftest(root, app, result_path):
         if done:
             return
         done.append(True)
-        ok = all(checks.values())
+        ok = all(v for k, v in checks.items() if not k.startswith("info_"))
         lines = [f"{'PASS' if ok else 'FAIL'}"] + [f"{k}: {v}" for k, v in checks.items()]
         result_path.write_text("\n".join(lines), encoding="utf-8")
         app.exit_code = 0 if ok else 1
         app.on_close()
 
     def after_record():
-        if app.recording:
+        if app.busy:
             root.after(300, after_record)
             return
         folder = app.last_folder
@@ -319,6 +615,18 @@ def run_selftest(root, app, result_path):
             rows = sum(1 for _ in open(folder / "labels.csv", encoding="utf-8")) - 1
         checks["recording_saved_frames"] = rows > 50
         checks["contact_sheet"] = bool(folder and (folder / "contact_sheet.jpg").exists())
+        try:
+            import onnxruntime  # noqa: F401
+            from eyetrack.live import PostProcessor, to_etvr
+            pp = PostProcessor(app.cfg["live"])
+            fake = {e: dict(yaw=5.0, pitch=2.0, logvar=-2.0, open=1.0, squint=0.0, wide=0.0) for e in ("left", "right")}
+            out = pp(fake, 1.0)
+            checks["live_parts"] = abs(to_etvr(out, app.cfg["live"])["EyeLidLeft"] - 1.0) < 1e-3
+        except Exception as exc:
+            checks["live_parts"] = False
+            checks["info_live_error"] = repr(exc)
+        cmd = app._trainer_cmd()
+        checks["info_training_tools_found"] = cmd is not None
         finish()
 
     def after_preview():
@@ -348,7 +656,9 @@ def main():
         cfg = load_config()
         cfg["stream"]["left_url"] = f"http://127.0.0.1:{port}/left.mjpg"
         cfg["stream"]["right_url"] = f"http://127.0.0.1:{port}/right.mjpg"
-        cfg["recorder"]["data_dir"] = tempfile.mkdtemp(prefix="eyetrack_selftest_")
+        tmp = Path(tempfile.mkdtemp(prefix="eyetrack_selftest_"))
+        cfg["recorder"]["data_dir"] = str(tmp / "sessions")
+        cfg["model"]["models_dir"] = str(tmp / "models")
     else:
         ensure_config_file()
         cfg = load_config()
@@ -356,7 +666,6 @@ def main():
     root = tk.Tk()
     app = App(root, cfg, selftest=args.selftest)
     app.exit_code = 0
-    # anything printed before the window existed
     while not log_q_early.empty():
         app.log_q.put(log_q_early.get())
     if isinstance(sys.stdout, QueueWriter):

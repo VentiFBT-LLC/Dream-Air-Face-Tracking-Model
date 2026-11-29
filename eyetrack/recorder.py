@@ -21,12 +21,13 @@ from pathlib import Path
 from .config import load_config, resolve_path
 from .mjpeg import open_eye_readers
 from .overlay import DesktopDisplay, Geometry, NullDisplay, Renderer, SteamVRDisplay, beep
+from .eyecheck import EyeVisibility
 from .protocol import build_protocol, total_seconds
 
 CSV_FIELDS = ["frame_id", "eye", "byte_offset", "byte_len", "stream_seq", "t_session", "step_index",
               "kind", "phase", "settle", "target_yaw_deg", "target_pitch_deg", "target_x_m", "target_y_m",
               "panel_yaw_deg", "panel_pitch_deg", "openness_l", "openness_r", "squint", "wide",
-              "head_yaw_deg", "head_pitch_deg", "head_roll_deg", "head_x_m", "head_y_m", "head_z_m"]
+              "gaze_valid_l", "gaze_valid_r", "head_yaw_deg", "head_pitch_deg", "head_roll_deg", "head_x_m", "head_y_m", "head_z_m"]
 # target_yaw/pitch: direction of the dot relative to the HEAD at that frame (what the model learns)
 # panel_yaw/pitch:  where the dot is on the panel (the prompt as designed)
 # head_*:           head pose relative to where it was when the session started
@@ -69,7 +70,11 @@ class SessionWriter:
             self.counts[eye] += 1
             self._next_id += 1
             self.csv.writerow(row)
-            if time.perf_counter() - last_flush > 2.0:
+            if time.perf_counter() - last_flush > 1.0 or self.q.empty():
+                # bins first, then the CSV, so a reader (the live trainer) never sees a row
+                # that points past the end of a .bin file
+                for f in self.bins.values():
+                    f.flush()
                 self.csv_file.flush()
                 last_flush = time.perf_counter()
 
@@ -121,6 +126,15 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
     if not wait_for_streams(left_r, right_r, stop_event=stop_event):
         log("No eye images received. In SRanibro: Settings > Output > tick 'Enable HTTP output'.")
         return None
+    vis = EyeVisibility()
+    for _ in range(30):
+        for eye, r in (("left", left_r), ("right", right_r)):
+            vis.feed(eye, r.get_latest()[2])
+        time.sleep(0.03)
+    problem = vis.problem()
+    if problem:
+        log("WARNING: " + problem)
+        log("Recording anyway - but put the headset on before recording, or the data is useless.")
 
     try:
         display = display_factory(geo)
@@ -148,6 +162,7 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
             t0 = time.perf_counter()
             shown_state, last_push = None, 0.0
             shown_target = step.target_at(0.0)
+            beeped = set()
             while True:
                 now = time.perf_counter()
                 t = now - t0
@@ -167,7 +182,13 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                 if not display.poll():
                     raise KeyboardInterrupt
 
+                for frac in step.beeps_at:
+                    tb = step.settle + frac * (step.duration - step.settle)
+                    if tb <= t and tb not in beeped:
+                        beeped.add(tb)
+                        beep(760, 150)
                 if step.record:
+                    labels = step.labels_at(t)
                     for eye, reader in eye_readers.items():
                         seq, t_arr, jpeg = reader.get_latest()
                         if jpeg is None or seq == last_seq[eye]:
@@ -176,6 +197,10 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                         if t_arr - last_saved[eye] < min_gap:
                             continue
                         last_saved[eye] = t_arr
+                        if vis.feed(eye, jpeg):
+                            p = vis.problem()
+                            if p:
+                                log("WARNING: " + p)
                         has_t = shown_target is not None
                         p_yaw, p_pitch = shown_target if has_t else (None, None)
                         x_m, y_m = geo.plane_xy(p_yaw, p_pitch) if has_t else (None, None)
@@ -188,9 +213,8 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                             "target_yaw_deg": _fmt(h_yaw), "target_pitch_deg": _fmt(h_pitch),
                             "target_x_m": _fmt(x_m), "target_y_m": _fmt(y_m),
                             "panel_yaw_deg": _fmt(p_yaw), "panel_pitch_deg": _fmt(p_pitch),
-                            "openness_l": _fmt(step.openness_l), "openness_r": _fmt(step.openness_r),
-                            "squint": _fmt(step.squint), "wide": _fmt(step.wide),
                         }
+                        row.update({k: _fmt(v) for k, v in labels.items()})
                         if hasattr(display, "head_pose_fields"):
                             row.update(display.head_pose_fields())
                         writer.put(eye, jpeg, row)

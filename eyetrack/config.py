@@ -32,8 +32,39 @@ DEFAULTS = {
         "eyelid_settle_s": 1.0,
         "eyelid_step_s": 3.0,
         "blink_natural_s": 6.0,
+        "ramp_seconds": 6.0,
         "texture_width_px": 800,
         "seed": None,
+    },
+    "model": {
+        "models_dir": "models",
+        "input_size": 112,
+        "ipd_mm": 64.0,
+    },
+    "train": {
+        "epochs": 40,
+        "batch_size": 256,
+        "lr": 0.002,
+        "watch_export_every_s": 45,
+    },
+    "live": {
+        "osc_host": "127.0.0.1",
+        "osc_port": 8889,            # VRCFT EyeTrackVR module (ETVR V2 protocol)
+        "osc_extra_port": 0,         # optional second receiver (0 = off), gets the same /v2/... messages
+        "gaze_gain": 1.0,            # >1 exaggerates eye movement on the avatar
+        "max_gaze_deg": 45.0,        # avatar gaze at full deflection (EyeLeftX = 1)
+        "gaze_min_cutoff": 1.2,      # One Euro filter: lower = smoother when still
+        "gaze_beta": 0.04,           # One Euro filter: higher = less lag on fast moves
+        "lid_min_cutoff": 4.0,
+        "lid_beta": 0.3,
+        "blink_close_below": 0.35,   # openness below this counts as closed (gaze is held)
+        "wink_enabled": True,
+        "lid_link": 0.65,            # how strongly both lids are pulled together (0 = independent)
+        "fuse_eyes": True,           # combine both eyes into one confident gaze + vergence
+        "invert_x": False,           # flip if the avatar looks left when you look right
+        "invert_y": False,           # flip if the avatar looks down when you look up
+        "squint_gain": 1.0,
+        "wide_gain": 1.0,
     },
 }
 

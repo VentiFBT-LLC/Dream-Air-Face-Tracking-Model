@@ -1,0 +1,468 @@
+"""Trains your personal eye model on your recordings and exports it for live tracking.
+
+The app runs this for you (Train tab). By hand:
+    python -m eyetrack.train --data App/data/sessions --out App/models [--watch]
+
+--watch keeps going: it picks up new recordings (even one that's still recording),
+keeps training, and re-exports the model every so often. Live tracking reloads it
+automatically, so tracking gets better while you calibrate.
+
+Writes to --out:
+    model.onnx          the model live tracking uses
+    model_meta.json     input size, label scales, validation scores
+    checkpoint.pt       for continuing training later
+    train_status.json   progress for the app
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError:  # the app checks for this and explains what to do
+    print("PyTorch isn't installed. Run 'Build App.bat' again; it installs the training tools.", flush=True)
+    raise
+
+from .dataset import SessionData, find_sessions, label_summary
+
+GAZE_SCALE = 20.0  # degrees per network unit
+MODEL_VERSION = 1
+
+
+# --------------------------------------------------------------------------- model
+def conv_bn(cin, cout, stride=1, groups=1):
+    k = 3
+    return nn.Sequential(nn.Conv2d(cin, cout, k, stride, k // 2, groups=groups, bias=False),
+                         nn.BatchNorm2d(cout), nn.SiLU(inplace=True))
+
+
+class Block(nn.Module):
+    """Residual block: 3x3 -> 3x3, optional downsample."""
+
+    def __init__(self, cin, cout, stride):
+        super().__init__()
+        self.a = conv_bn(cin, cout, stride)
+        self.b = nn.Sequential(nn.Conv2d(cout, cout, 3, 1, 1, bias=False), nn.BatchNorm2d(cout))
+        self.skip = (nn.Identity() if stride == 1 and cin == cout else
+                     nn.Sequential(nn.Conv2d(cin, cout, 1, stride, bias=False), nn.BatchNorm2d(cout)))
+
+    def forward(self, x):
+        return F.silu(self.b(self.a(x)) + self.skip(x))
+
+
+class EyeNet(nn.Module):
+    """One small network for both eyes (right eye arrives mirrored, channel 2 says which eye)."""
+
+    def __init__(self, width=32):
+        super().__init__()
+        w = width
+        self.stem = conv_bn(2, w, 2)                       # 56
+        self.layers = nn.Sequential(
+            Block(w, w, 1), Block(w, 2 * w, 2),            # 28
+            Block(2 * w, 2 * w, 1), Block(2 * w, 4 * w, 2),  # 14
+            Block(4 * w, 4 * w, 1), Block(4 * w, 6 * w, 2),  # 7
+            Block(6 * w, 6 * w, 1))
+        c = 6 * w
+        # keep coarse "where" information (pupil position) instead of only averaging it away
+        self.pool = nn.AdaptiveAvgPool2d(3)
+        self.fc = nn.Sequential(nn.Flatten(), nn.Linear(c * 9, 256), nn.SiLU(inplace=True), nn.Dropout(0.1))
+        self.gaze = nn.Linear(256, 4)    # yaw, pitch, log-variance yaw, log-variance pitch
+        self.lids = nn.Linear(256, 3)    # openness, squint, wide (logits)
+
+    def forward(self, x):
+        h = self.fc(self.pool(self.layers(self.stem(x))))
+        g = self.gaze(h)
+        lids = torch.sigmoid(self.lids(h))
+        return g[:, :2], g[:, 2:].clamp(-8, 6), lids[:, 0:1], lids[:, 1:2], lids[:, 2:3]
+
+
+# --------------------------------------------------------------------------- augmentation (GPU)
+def augment(x, strength=1.0):
+    """x: float [N,1,H,W] in 0..1. Simulates headset slipping, lighting, blur, noise, lashes."""
+    n, _, h, w = x.shape
+    dev = x.device
+    s = strength
+    ang = (torch.rand(n, device=dev) - 0.5) * 2 * math.radians(7) * s
+    sc = 1 + (torch.rand(n, device=dev) - 0.5) * 0.16 * s
+    tx = (torch.rand(n, device=dev) - 0.5) * 0.12 * s
+    ty = (torch.rand(n, device=dev) - 0.5) * 0.12 * s
+    cos, sin = torch.cos(ang) / sc, torch.sin(ang) / sc
+    theta = torch.stack([torch.stack([cos, -sin, tx], 1), torch.stack([sin, cos, ty], 1)], 1)
+    grid = F.affine_grid(theta, x.shape, align_corners=False)
+    x = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    # brightness / contrast / gamma
+    gamma = torch.exp((torch.rand(n, 1, 1, 1, device=dev) - 0.5) * 0.7 * s)
+    x = x.clamp(1e-4, 1) ** gamma
+    x = x * (1 + (torch.rand(n, 1, 1, 1, device=dev) - 0.5) * 0.5 * s) + (torch.rand(n, 1, 1, 1, device=dev) - 0.5) * 0.2 * s
+    # uneven IR lighting: a soft gradient across the image
+    gx = torch.linspace(-1, 1, w, device=dev).view(1, 1, 1, w)
+    gy = torch.linspace(-1, 1, h, device=dev).view(1, 1, h, 1)
+    a = (torch.rand(n, 2, 1, 1, device=dev) - 0.5) * 0.25 * s
+    x = x * (1 + a[:, :1] * gx + a[:, 1:] * gy)
+    # blur some images (focus / motion)
+    blur = torch.rand(n, device=dev) < 0.25 * s
+    if blur.any():
+        k = torch.tensor([1, 4, 6, 4, 1], device=dev, dtype=x.dtype)
+        k = (k[:, None] * k[None, :]) / 256
+        xb = F.conv2d(F.pad(x[blur], (2, 2, 2, 2), mode="replicate"), k.view(1, 1, 5, 5))
+        x = x.clone()
+        x[blur] = xb
+    # occlusion bands / blobs (lashes, reflections) on a few images
+    occ = torch.rand(n, device=dev) < 0.15 * s
+    if occ.any():
+        idx = occ.nonzero().flatten()
+        for i in idx.tolist():
+            y0 = int(torch.randint(0, h - 8, (1,)))
+            hh = int(torch.randint(3, 10, (1,)))
+            x[i, :, y0:y0 + hh, :] = x[i, :, y0:y0 + hh, :] * float(torch.rand(1)) * 0.6
+    x = x + torch.randn_like(x) * (0.02 * s * torch.rand(n, 1, 1, 1, device=dev))
+    return x.clamp(0, 1)
+
+
+def to_net(x_u01, eye):
+    """[N,1,H,W] 0..1 + eye ids [N] -> network input; same normalisation as dataset.normalize."""
+    x = x_u01 * 255.0
+    m = x.mean(dim=(2, 3), keepdim=True)
+    sd = x.std(dim=(2, 3), keepdim=True, unbiased=False).clamp_min(4.0)
+    x = (x - m) / sd
+    e = eye.view(-1, 1, 1, 1).expand_as(x)
+    return torch.cat([x, e], 1)
+
+
+# --------------------------------------------------------------------------- loss / metrics
+def losses(out, y):
+    gaze, logvar, op, sq, wd = out
+    yaw_pitch = y[:, 0:2] / GAZE_SCALE
+    gmask = (y[:, 6] > 0.5) & ~torch.isnan(yaw_pitch).any(1)
+    total = gaze.sum() * 0.0
+    parts = {}
+    if gmask.any():
+        err = (gaze[gmask] - yaw_pitch[gmask]) ** 2
+        lv = logvar[gmask]
+        # Gaussian NLL: learns how sure it is about each image (used to blend the two eyes live)
+        nll = 0.5 * (err * torch.exp(-lv) + lv)
+        huber = F.smooth_l1_loss(gaze[gmask], yaw_pitch[gmask], beta=0.05, reduction="none")
+        total = total + (nll.mean() * 0.5 + huber.mean() * 10.0)
+        parts["gaze"] = float(huber.mean())
+    for name, pred, col, w in (("open", op, 2, 3.0), ("squint", sq, 3, 1.5), ("wide", wd, 4, 1.5)):
+        t = y[:, col]
+        m = ~torch.isnan(t)
+        if m.any():
+            l = F.smooth_l1_loss(pred[m, 0], t[m].clamp(0, 1), beta=0.1)
+            total = total + w * l
+            parts[name] = float(l)
+    return total, parts
+
+
+@torch.no_grad()
+def evaluate(model, X, Y, E, device, bs=1024):
+    model.eval()
+    gaze_err, open_err, sq_err, wd_err, closed_acc = [], [], [], [], []
+    for i in range(0, len(X), bs):
+        xb = torch.from_numpy(X[i:i + bs]).to(device).float().unsqueeze(1) / 255.0
+        eb = torch.from_numpy(E[i:i + bs]).to(device)
+        yb = torch.from_numpy(Y[i:i + bs]).to(device)
+        g, lv, op, sq, wd = model(to_net(xb, eb))
+        m = (yb[:, 6] > 0.5) & ~torch.isnan(yb[:, 0:2]).any(1)
+        if m.any():
+            d = (g[m] * GAZE_SCALE - yb[m, 0:2])
+            gaze_err.append(torch.sqrt((d ** 2).sum(1)).cpu())
+        for lst, pred, col in ((open_err, op, 2), (sq_err, sq, 3), (wd_err, wd, 4)):
+            t = yb[:, col]
+            mm = ~torch.isnan(t)
+            if mm.any():
+                lst.append((pred[mm, 0] - t[mm]).abs().cpu())
+        t = yb[:, 2]
+        mm = (t < 0.15) | (t > 0.85)
+        if mm.any():
+            closed_acc.append(((op[mm, 0] < 0.5) == (t[mm] < 0.5)).float().cpu())
+
+    def mean(lst):
+        return float(torch.cat(lst).mean()) if lst else None
+
+    def pct(lst, q):
+        return float(torch.quantile(torch.cat(lst), q)) if lst else None
+
+    return {"gaze_err_deg": mean(gaze_err), "gaze_err_deg_p90": pct(gaze_err, 0.9),
+            "openness_err": mean(open_err), "blink_accuracy": mean(closed_acc),
+            "squint_err": mean(sq_err), "wide_err": mean(wd_err)}
+
+
+def describe(m):
+    def f(v, fmt):
+        return "n/a" if v is None else fmt.format(v)
+    return (f"gaze error {f(m['gaze_err_deg'], '{:.2f}')}° (90% under {f(m['gaze_err_deg_p90'], '{:.1f}')}°), "
+            f"blink {f(m['blink_accuracy'] and m['blink_accuracy'] * 100, '{:.0f}')}% right, "
+            f"eyelid error {f(m['openness_err'], '{:.2f}')}, squint {f(m['squint_err'], '{:.2f}')}, "
+            f"wide {f(m['wide_err'], '{:.2f}')}")
+
+
+# --------------------------------------------------------------------------- data
+class Data:
+    def __init__(self, data_dir, size, ipd_mm, val_session=True):
+        self.data_dir = data_dir
+        self.size = size
+        self.ipd_mm = ipd_mm
+        self.sessions = {}
+        self.val_session = val_session
+
+    def refresh(self):
+        added = 0
+        for folder in find_sessions(self.data_dir):
+            sd = self.sessions.get(folder.name)
+            if sd is None:
+                sd = self.sessions[folder.name] = SessionData(folder, self.size, self.ipd_mm)
+            added += sd.update()
+        return added
+
+    def split(self, seed=0):
+        """Train / validation arrays. Validation = the newest complete session if there are 2+,
+        otherwise every 7th prompt (whole prompts, so near-identical frames don't leak)."""
+        names = sorted(n for n, s in self.sessions.items() if s.images)
+        arrs = {n: self.sessions[n].arrays() for n in names}
+        val_names = []
+        if self.val_session and len(names) >= 2:
+            done = [n for n in names if self.sessions[n].meta.get("ended")] or names
+            val_names = [done[-1]] if len(done) >= 2 or done[-1] != names[-1] else [names[-2]]
+        tr, va = [], []
+        for n in names:
+            im, lb, gr = arrs[n]
+            if n in val_names:
+                va.append((im, lb))
+            elif val_names:
+                tr.append((im, lb))
+            else:
+                vm = (gr % 7) == 3
+                tr.append((im[~vm], lb[~vm]))
+                va.append((im[vm], lb[vm]))
+
+        def cat(parts):
+            if not parts:
+                return np.zeros((0, self.size, self.size), np.uint8), np.zeros((0, 8), np.float32)
+            return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+        return cat(tr), cat(va), val_names
+
+
+def balanced_weights(Y):
+    """Sample rare things (closed eyes, squint, wide) more often so they get learned properly."""
+    w = np.ones(len(Y), np.float64)
+    op, sq, wd = Y[:, 2], Y[:, 3], Y[:, 4]
+    groups = [np.nan_to_num(op, nan=1) < 0.3, (np.nan_to_num(op, nan=1) >= 0.3) & (np.nan_to_num(op, nan=1) < 0.8),
+              np.nan_to_num(sq) > 0.3, np.nan_to_num(wd) > 0.3]
+    n = len(Y)
+    for g in groups:
+        k = int(g.sum())
+        if k:
+            w[g] *= min(6.0, max(1.0, 0.12 * n / k))
+    return w / w.sum()
+
+
+# --------------------------------------------------------------------------- export
+def export(model, out_dir, size, metrics, info, device):
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+    m = model.to("cpu").float()
+    dummy = torch.zeros(1, 2, size, size)
+    tmp = out_dir / "model.tmp.onnx"
+    kwargs = dict(input_names=["input"], output_names=["gaze", "gaze_logvar", "openness", "squint", "wide"],
+                  dynamic_axes={"input": {0: "n"}, "gaze": {0: "n"}, "gaze_logvar": {0: "n"},
+                                "openness": {0: "n"}, "squint": {0: "n"}, "wide": {0: "n"}},
+                  opset_version=17)
+    try:
+        torch.onnx.export(m, dummy, str(tmp), dynamo=False, **kwargs)
+    except TypeError:  # older torch without the dynamo argument
+        torch.onnx.export(m, dummy, str(tmp), **kwargs)
+    os.replace(tmp, out_dir / "model.onnx")
+    meta = {"version": MODEL_VERSION, "input_size": size, "gaze_scale_deg": GAZE_SCALE,
+            "right_eye_mirrored": True, "exported": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "metrics": metrics, **info}
+    tmpm = out_dir / "model_meta.tmp.json"
+    tmpm.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(tmpm, out_dir / "model_meta.json")
+    model.to(device)
+
+
+def write_status(out_dir, **kw):
+    try:
+        p = Path(out_dir) / "train_status.json"
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"time": time.time(), **kw}), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------- main loop
+def train(args):
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stop_file = out_dir / "stop_training"
+    if stop_file.exists():
+        stop_file.unlink()
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        print(f"Training on {torch.cuda.get_device_name(0)}", flush=True)
+    else:
+        print("Training on the CPU (slow). The GPU version of PyTorch isn't installed or no GPU found.", flush=True)
+
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    data = Data(args.data, args.size, args.ipd)
+    model = EyeNet(args.width).to(device)
+    ckpt_path = out_dir / "checkpoint.pt"
+    if ckpt_path.exists() and not args.fresh:
+        try:
+            ck = torch.load(ckpt_path, map_location=device)
+            if ck.get("size") == args.size and ck.get("width") == args.width:
+                model.load_state_dict(ck["model"])
+                print("Continuing from the last trained model.", flush=True)
+        except Exception as exc:
+            print(f"Couldn't load the old checkpoint ({exc}); starting fresh.", flush=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    use_amp = device.type == "cuda"
+
+    best = None
+    last_export = 0.0
+    epoch = 0
+    steps_per_epoch = None
+    total_epochs = args.epochs
+    Xtr = Ytr = Xva = Yva = None
+    need_split = True
+    write_status(out_dir, state="loading", message="Loading recordings...")
+    while True:
+        if stop_file.exists():
+            print("Stop requested.", flush=True)
+            break
+        new = data.refresh()
+        if new or need_split:
+            (Xtr, Ytr), (Xva, Yva), val_names = data.split()
+            need_split = False
+            if new:
+                print(f"Loaded {new} new images. Training set: {label_summary(Ytr)}. "
+                      f"Validation: {len(Yva)} images" + (f" (session {val_names[0]})" if val_names else ""),
+                      flush=True)
+            Etr, Eva = Ytr[:, 5].astype(np.float32), Yva[:, 5].astype(np.float32)
+            weights = balanced_weights(Ytr) if len(Ytr) else None
+            steps_per_epoch = max(20, min(400, len(Ytr) // args.batch_size))
+            if new and args.watch:
+                # more data arrived: keep training a while longer
+                total_epochs = max(total_epochs, epoch + args.watch_epochs)
+        if len(Ytr) < 200:
+            write_status(out_dir, state="waiting", message="Waiting for recordings (need at least a few prompts)...")
+            if not args.watch:
+                print("Not enough recorded data to train. Record a session first.", flush=True)
+                return 1
+            time.sleep(3)
+            continue
+
+        # cosine learning rate over the planned epochs, restarted when new data comes in
+        frac = min(1.0, epoch / max(1, total_epochs))
+        lr = args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * frac)))
+        for g in opt.param_groups:
+            g["lr"] = lr
+
+        model.train()
+        t0 = time.perf_counter()
+        sums = {}
+        idx_all = rng.choice(len(Ytr), size=steps_per_epoch * args.batch_size, p=weights)
+        for s in range(steps_per_epoch):
+            idx = idx_all[s * args.batch_size:(s + 1) * args.batch_size]
+            xb = torch.from_numpy(Xtr[idx]).to(device, non_blocking=True).float().unsqueeze(1) / 255.0
+            yb = torch.from_numpy(Ytr[idx]).to(device, non_blocking=True)
+            eb = torch.from_numpy(Etr[idx]).to(device, non_blocking=True)
+            xb = augment(xb, args.aug)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                out = model(to_net(xb, eb))
+            out = tuple(o.float() for o in out)
+            loss, parts = losses(out, yb)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            opt.step()
+            for k, v in parts.items():
+                sums[k] = sums.get(k, 0.0) + v
+        epoch += 1
+        metrics = evaluate(model, Xva, Yva, Eva, device) if len(Yva) else {}
+        dt = time.perf_counter() - t0
+        msg = f"Round {epoch}/{total_epochs} ({dt:.1f}s): " + (describe(metrics) if metrics else "no validation data")
+        print(msg, flush=True)
+        score = metrics.get("gaze_err_deg") or 99.0
+        if metrics.get("openness_err") is not None:
+            score += 10 * metrics["openness_err"]
+        improved = best is None or score < best
+        if improved:
+            best = score
+        torch.save({"model": model.state_dict(), "size": args.size, "width": args.width}, ckpt_path)
+
+        done = epoch >= total_epochs
+        now = time.perf_counter()
+        if (improved and (now - last_export > args.export_every or done)) or (done and last_export == 0):
+            export(model, out_dir, args.size, metrics,
+                   {"train_images": int(len(Ytr)), "val_images": int(len(Yva)), "epoch": epoch,
+                    "sessions": sorted(data.sessions)}, device)
+            last_export = now
+            print("Saved model.onnx (live tracking picks it up automatically).", flush=True)
+        write_status(out_dir, state="training", epoch=epoch, total_epochs=total_epochs, metrics=metrics,
+                     message=msg)
+        if done:
+            if not args.watch:
+                break
+            write_status(out_dir, state="idle", epoch=epoch, total_epochs=total_epochs, metrics=metrics,
+                         message="Up to date. Waiting for new recordings...")
+            # wait for new data
+            while not stop_file.exists():
+                time.sleep(3)
+                if data.refresh():
+                    need_split = True
+                    total_epochs = epoch + args.watch_epochs
+                    print("New recordings found - training more.", flush=True)
+                    break
+            else:
+                print("Stop requested.", flush=True)
+                break
+    if best is not None:
+        # final export of the last weights if they were the best seen
+        pass
+    write_status(out_dir, state="done", epoch=epoch, message="Training finished.")
+    print("Training finished.", flush=True)
+    return 0
+
+
+def main(argv=None):
+    from .config import load_config, resolve_path
+    cfg = load_config()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default=str(resolve_path(cfg["recorder"]["data_dir"])))
+    ap.add_argument("--out", default=str(resolve_path(cfg["model"]["models_dir"])))
+    ap.add_argument("--size", type=int, default=cfg["model"]["input_size"])
+    ap.add_argument("--ipd", type=float, default=cfg["model"]["ipd_mm"])
+    ap.add_argument("--epochs", type=int, default=cfg["train"]["epochs"])
+    ap.add_argument("--watch-epochs", type=int, default=15)
+    ap.add_argument("--batch-size", type=int, default=cfg["train"]["batch_size"])
+    ap.add_argument("--lr", type=float, default=cfg["train"]["lr"])
+    ap.add_argument("--width", type=int, default=32)
+    ap.add_argument("--aug", type=float, default=1.0)
+    ap.add_argument("--export-every", type=float, default=cfg["train"]["watch_export_every_s"])
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--fresh", action="store_true", help="ignore the previous checkpoint")
+    ap.add_argument("--cpu", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        return train(args)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
