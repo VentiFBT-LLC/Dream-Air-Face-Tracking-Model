@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 NAN = float("nan")
+NCOL = 10
 
 
 def prep_u8(gray, eye, size):
@@ -68,7 +69,7 @@ class SessionData:
         self.ipd_mm = ipd_mm
         self.rows_read = 0
         self.images = []          # list of uint8 [size,size]
-        self.labels = []          # list of float32 [8]: yaw, pitch, open, squint, wide, eye, gaze_ok, phase_id
+        self.labels = []          # float32 [10]: yaw, pitch, open, squint, wide, eye, gaze_ok, phase_id, brow_up, brow_down
         self.groups = []          # step index (for held-out validation blocks)
         self.meta = {}
         self._csv_pos = 0
@@ -159,13 +160,14 @@ class SessionData:
             yaw = pitch = NAN
         self.images.append(prep_u8(gray, eye, self.size))
         self.labels.append(np.array([yaw, pitch, openness, _f(row.get("squint", "")), _f(row.get("wide", "")),
-                                     0.0 if eye == "left" else 1.0, gaze_ok, 0.0], np.float32))
+                                     0.0 if eye == "left" else 1.0, gaze_ok, 0.0,
+                                     _f(row.get("brow_up", "")), _f(row.get("brow_down", ""))], np.float32))
         self.groups.append(int(row.get("step_index") or 0))
         return True
 
     def arrays(self):
         if not self.images:
-            return (np.zeros((0, self.size, self.size), np.uint8), np.zeros((0, 8), np.float32),
+            return (np.zeros((0, self.size, self.size), np.uint8), np.zeros((0, NCOL), np.float32),
                     np.zeros((0,), np.int64))
         return np.stack(self.images), np.stack(self.labels), np.asarray(self.groups, np.int64)
 
@@ -186,4 +188,6 @@ def label_summary(labels):
     closed = int(np.sum(labels[:, 2] < 0.2))
     sq = int(np.sum(labels[:, 3] > 0.5))
     wd = int(np.sum(labels[:, 4] > 0.5))
-    return f"{len(labels)} images: {g} with gaze, {o} with eyelid labels ({closed} closed), {sq} squint, {wd} wide"
+    bu = int(np.sum(labels[:, 8] > 0.5))
+    bd = int(np.sum(labels[:, 9] > 0.5))
+    return f"{len(labels)} images: {g} with gaze, {o} with eyelid labels ({closed} closed), {sq} squint, {wd} wide, {bu} brow up, {bd} brow down"

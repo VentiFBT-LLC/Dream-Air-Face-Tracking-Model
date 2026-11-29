@@ -34,7 +34,8 @@ except ImportError:  # the app checks for this and explains what to do
 from .dataset import SessionData, find_sessions, label_summary
 
 GAZE_SCALE = 20.0  # degrees per network unit
-MODEL_VERSION = 1
+MODEL_VERSION = 2
+OUTPUTS = ["gaze", "gaze_logvar", "openness", "squint", "wide", "brow_up", "brow_down"]
 
 
 # --------------------------------------------------------------------------- model
@@ -77,13 +78,14 @@ class EyeNet(nn.Module):
         self.pool = nn.Sequential(nn.Conv2d(c, 32, 1, bias=False), nn.BatchNorm2d(32), nn.SiLU(inplace=True))
         self.fc = nn.Sequential(nn.Flatten(), nn.Linear(32 * fm * fm, 256), nn.SiLU(inplace=True), nn.Dropout(0.1))
         self.gaze = nn.Linear(256, 4)    # yaw, pitch, log-variance yaw, log-variance pitch
-        self.lids = nn.Linear(256, 3)    # openness, squint, wide (logits)
+        self.lids = nn.Linear(256, 5)    # openness, squint, wide, brow up, brow down (logits)
 
     def forward(self, x):
         h = self.fc(self.pool(self.layers(self.stem(x))))
         g = self.gaze(h)
         lids = torch.sigmoid(self.lids(h))
-        return g[:, :2], g[:, 2:].clamp(-8, 6), lids[:, 0:1], lids[:, 1:2], lids[:, 2:3]
+        return (g[:, :2], g[:, 2:].clamp(-8, 6), lids[:, 0:1], lids[:, 1:2], lids[:, 2:3],
+                lids[:, 3:4], lids[:, 4:5])
 
 
 # --------------------------------------------------------------------------- augmentation (GPU)
@@ -141,7 +143,7 @@ def to_net(x_u01, eye):
 
 # --------------------------------------------------------------------------- loss / metrics
 def losses(out, y):
-    gaze, logvar, op, sq, wd = out
+    gaze, logvar, op, sq, wd, bu, bd = out
     yaw_pitch = y[:, 0:2] / GAZE_SCALE
     gmask = (y[:, 6] > 0.5) & ~torch.isnan(yaw_pitch).any(1)
     total = gaze.sum() * 0.0
@@ -154,7 +156,8 @@ def losses(out, y):
         huber = F.smooth_l1_loss(gaze[gmask], yaw_pitch[gmask], beta=0.05, reduction="none")
         total = total + (nll.mean() * 0.5 + huber.mean() * 10.0)
         parts["gaze"] = float(huber.mean())
-    for name, pred, col, w in (("open", op, 2, 3.0), ("squint", sq, 3, 1.5), ("wide", wd, 4, 1.5)):
+    for name, pred, col, w in (("open", op, 2, 3.0), ("squint", sq, 3, 1.5), ("wide", wd, 4, 1.5),
+                               ("brow_up", bu, 8, 1.0), ("brow_down", bd, 9, 1.0)):
         t = y[:, col]
         m = ~torch.isnan(t)
         if m.any():
@@ -167,17 +170,17 @@ def losses(out, y):
 @torch.no_grad()
 def evaluate(model, X, Y, E, device, bs=1024):
     model.eval()
-    gaze_err, open_err, sq_err, wd_err, closed_acc = [], [], [], [], []
+    gaze_err, open_err, sq_err, wd_err, closed_acc, bu_err, bd_err = [], [], [], [], [], [], []
     for i in range(0, len(X), bs):
         xb = torch.from_numpy(X[i:i + bs]).to(device).float().unsqueeze(1) / 255.0
         eb = torch.from_numpy(E[i:i + bs]).to(device)
         yb = torch.from_numpy(Y[i:i + bs]).to(device)
-        g, lv, op, sq, wd = model(to_net(xb, eb))
+        g, lv, op, sq, wd, bu, bd = model(to_net(xb, eb))
         m = (yb[:, 6] > 0.5) & ~torch.isnan(yb[:, 0:2]).any(1)
         if m.any():
             d = (g[m] * GAZE_SCALE - yb[m, 0:2])
             gaze_err.append(torch.sqrt((d ** 2).sum(1)).cpu())
-        for lst, pred, col in ((open_err, op, 2), (sq_err, sq, 3), (wd_err, wd, 4)):
+        for lst, pred, col in ((open_err, op, 2), (sq_err, sq, 3), (wd_err, wd, 4), (bu_err, bu, 8), (bd_err, bd, 9)):
             t = yb[:, col]
             mm = ~torch.isnan(t)
             if mm.any():
@@ -195,7 +198,8 @@ def evaluate(model, X, Y, E, device, bs=1024):
 
     return {"gaze_err_deg": mean(gaze_err), "gaze_err_deg_p90": pct(gaze_err, 0.9),
             "openness_err": mean(open_err), "blink_accuracy": mean(closed_acc),
-            "squint_err": mean(sq_err), "wide_err": mean(wd_err)}
+            "squint_err": mean(sq_err), "wide_err": mean(wd_err),
+            "brow_up_err": mean(bu_err), "brow_down_err": mean(bd_err)}
 
 
 def describe(m):
@@ -204,7 +208,9 @@ def describe(m):
     return (f"gaze error {f(m['gaze_err_deg'], '{:.2f}')}° (90% under {f(m['gaze_err_deg_p90'], '{:.1f}')}°), "
             f"blink {f(m['blink_accuracy'] and m['blink_accuracy'] * 100, '{:.0f}')}% right, "
             f"eyelid error {f(m['openness_err'], '{:.2f}')}, squint {f(m['squint_err'], '{:.2f}')}, "
-            f"wide {f(m['wide_err'], '{:.2f}')}")
+            f"wide {f(m['wide_err'], '{:.2f}')}"
+            + (f", brows {f(m.get('brow_up_err'), '{:.2f}')}/{f(m.get('brow_down_err'), '{:.2f}')}"
+               if m.get("brow_up_err") is not None or m.get("brow_down_err") is not None else ""))
 
 
 # --------------------------------------------------------------------------- data
@@ -248,7 +254,7 @@ class Data:
 
         def cat(parts):
             if not parts:
-                return np.zeros((0, self.size, self.size), np.uint8), np.zeros((0, 8), np.float32)
+                return np.zeros((0, self.size, self.size), np.uint8), np.zeros((0, 10), np.float32)
             return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
         return cat(tr), cat(va), val_names
 
@@ -258,7 +264,8 @@ def balanced_weights(Y):
     w = np.ones(len(Y), np.float64)
     op, sq, wd = Y[:, 2], Y[:, 3], Y[:, 4]
     groups = [np.nan_to_num(op, nan=1) < 0.3, (np.nan_to_num(op, nan=1) >= 0.3) & (np.nan_to_num(op, nan=1) < 0.8),
-              np.nan_to_num(sq) > 0.3, np.nan_to_num(wd) > 0.3]
+              np.nan_to_num(sq) > 0.3, np.nan_to_num(wd) > 0.3,
+              np.nan_to_num(Y[:, 8]) > 0.3, np.nan_to_num(Y[:, 9]) > 0.3]
     n = len(Y)
     for g in groups:
         k = int(g.sum())
@@ -275,9 +282,8 @@ def export(model, out_dir, size, metrics, info, device):
     m = model.to("cpu").float()
     dummy = torch.zeros(1, 2, size, size)
     tmp = out_dir / "model.tmp.onnx"
-    kwargs = dict(input_names=["input"], output_names=["gaze", "gaze_logvar", "openness", "squint", "wide"],
-                  dynamic_axes={"input": {0: "n"}, "gaze": {0: "n"}, "gaze_logvar": {0: "n"},
-                                "openness": {0: "n"}, "squint": {0: "n"}, "wide": {0: "n"}},
+    kwargs = dict(input_names=["input"], output_names=OUTPUTS,
+                  dynamic_axes={k: {0: "n"} for k in ["input"] + OUTPUTS},
                   opset_version=17)
     try:
         torch.onnx.export(m, dummy, str(tmp), dynamo=False, **kwargs)
@@ -326,7 +332,15 @@ def train(args):
         try:
             ck = torch.load(ckpt_path, map_location=device)
             if ck.get("size") == args.size and ck.get("width") == args.width:
-                model.load_state_dict(ck["model"])
+                own = model.state_dict()
+                keep = {k: v for k, v in ck["model"].items() if k in own and own[k].shape == v.shape}
+                # new outputs (e.g. eyebrows): copy what fits from the old layer, the rest starts fresh
+                for k, v in ck["model"].items():
+                    if k in own and k not in keep and own[k].dim() == v.dim() and own[k].shape[1:] == v.shape[1:]:
+                        t = own[k].clone()
+                        t[:v.shape[0]] = v
+                        keep[k] = t
+                model.load_state_dict(keep, strict=False)
                 print("Continuing from the last trained model.", flush=True)
         except Exception as exc:
             print(f"Couldn't load the old checkpoint ({exc}); starting fresh.", flush=True)

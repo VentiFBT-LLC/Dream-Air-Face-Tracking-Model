@@ -27,7 +27,7 @@ from .protocol import build_protocol, total_seconds
 CSV_FIELDS = ["frame_id", "eye", "byte_offset", "byte_len", "stream_seq", "t_session", "step_index",
               "kind", "phase", "settle", "target_yaw_deg", "target_pitch_deg", "target_x_m", "target_y_m",
               "panel_yaw_deg", "panel_pitch_deg", "openness_l", "openness_r", "squint", "wide",
-              "gaze_valid_l", "gaze_valid_r", "head_yaw_deg", "head_pitch_deg", "head_roll_deg", "head_x_m", "head_y_m", "head_z_m"]
+              "brow_up", "brow_down", "gaze_valid_l", "gaze_valid_r", "head_yaw_deg", "head_pitch_deg", "head_roll_deg", "head_x_m", "head_y_m", "head_z_m"]
 # target_yaw/pitch: direction of the dot relative to the HEAD at that frame (what the model learns)
 # panel_yaw/pitch:  where the dot is on the panel (the prompt as designed)
 # head_*:           head pose relative to where it was when the session started

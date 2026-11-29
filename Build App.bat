@@ -25,7 +25,7 @@ echo Build started %date% %time% > "%LOG%"
 
 rem ---------------------------------------------------------------- 1. Python
 if exist "%VPY%" goto have_venv
-echo  [1/5] Getting the build tools (Python %PYVER%)...
+echo  [1/6] Getting the build tools (Python %PYVER%)...
 if exist "%PRIVPY%" goto make_venv
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/%PYVER%/python-%PYVER%-amd64.exe' -OutFile '%TOOLS%\python-installer.exe'" >> "%LOG%" 2>&1
 if not exist "%TOOLS%\python-installer.exe" (
@@ -63,7 +63,7 @@ if errorlevel 1 (
 )
 
 rem ---------------------------------------------------------------- 2. libraries
-echo  [2/5] Installing libraries...
+echo  [2/6] Installing libraries...
 "%VPY%" -m pip install --upgrade pip >> "%LOG%" 2>&1
 "%VPY%" -m pip install -r "%ROOT%requirements.txt" pyinstaller >> "%LOG%" 2>&1
 if errorlevel 1 (
@@ -72,7 +72,7 @@ if errorlevel 1 (
 )
 
 rem ---------------------------------------------------------------- 3. training tools (GPU)
-echo  [3/5] Installing the training tools (PyTorch for your NVIDIA GPU)...
+echo  [3/6] Installing the training tools (PyTorch for your NVIDIA GPU)...
 "%VPY%" -c "import torch, onnx; assert torch.cuda.is_available()" >> "%LOG%" 2>&1
 if not errorlevel 1 goto have_torch
 "%VPY%" -m pip install torch --index-url https://download.pytorch.org/whl/cu128 >> "%LOG%" 2>&1
@@ -84,7 +84,7 @@ if not errorlevel 1 set "TRAIN_OK=yes"
 if "%TRAIN_OK%"=="no" echo  Note: the training test failed (the app still works). Send build_log.txt to Claude.
 
 rem ---------------------------------------------------------------- 4. build
-echo  [4/5] Building the app...
+echo  [4/6] Building the app...
 if exist "%TOOLS%\dist" rmdir /s /q "%TOOLS%\dist"
 "%VPY%" -m PyInstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --collect-all onnxruntime --hidden-import PIL._tkinter_finder --exclude-module torch --exclude-module onnx --distpath "%TOOLS%\dist" --workpath "%TOOLS%\work" --specpath "%TOOLS%" "%ROOT%app.py" >> "%LOG%" 2>&1
 if not exist "%TOOLS%\dist\DreamAirEyeTracking\DreamAirEyeTracking.exe" (
@@ -93,7 +93,7 @@ if not exist "%TOOLS%\dist\DreamAirEyeTracking\DreamAirEyeTracking.exe" (
 )
 
 rem ---------------------------------------------------------------- 5. self-test
-echo  [5/5] Testing the app (a window opens for about 15 seconds)...
+echo  [5/6] Testing the app (a window opens for about 15 seconds)...
 set "BUILT=%TOOLS%\dist\DreamAirEyeTracking"
 if exist "%BUILT%\selftest_result.txt" del "%BUILT%\selftest_result.txt"
 start "" /wait "%BUILT%\DreamAirEyeTracking.exe" --selftest
@@ -111,6 +111,12 @@ if exist "%BUILT%\selftest_result.txt" (
     goto failed
 )
 
+rem ---------------------------------------------------------------- 6. VRCFT module
+echo  [6/6] Building the VRCFaceTracking module (close VRCFaceTracking first)...
+set "MODULE_OK=no"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%vrcft-module\build_module.ps1" -Root "%ROOT:~0,-1%" -Tools "%TOOLS%" >> "%LOG%" 2>&1
+if not errorlevel 1 set "MODULE_OK=yes"
+
 rem ---------------------------------------------------------------- install into App\
 robocopy "%BUILT%" "%ROOT%App" /E /NFL /NDL /NJH /NJS /NP >> "%LOG%" 2>&1
 if errorlevel 8 (
@@ -123,6 +129,8 @@ echo  ============================================================
 echo   Done!  Your app is:  App\DreamAirEyeTracking.exe
 if "%TRAIN_OK%"=="yes" echo   Training tools: OK
 if "%TRAIN_OK%"=="no"  echo   Training tools: NOT working - send build_log.txt to Claude
+if "%MODULE_OK%"=="yes" echo   VRCFT module: installed (restart VRCFaceTracking)
+if "%MODULE_OK%"=="no"  echo   VRCFT module: NOT built - tell Claude (build_log.txt)
 echo  ============================================================
 echo.
 explorer "%ROOT%App"

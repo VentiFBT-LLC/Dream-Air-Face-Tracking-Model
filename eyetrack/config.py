@@ -57,7 +57,9 @@ DEFAULTS = {
     "live": {
         "osc_host": "127.0.0.1",
         "osc_port": 8889,            # VRCFT EyeTrackVR module (ETVR V2 protocol)
-        "osc_extra_port": 0,         # optional second receiver (0 = off), gets the same /v2/... messages
+        "osc_extra_port": 0,
+        "module_port": 8890,         # our own "Dream Air Eye Tracking" VRCFT module
+        "send_etvr": True,           # also send to the EyeTrackVR module (harmless if not installed)         # optional second receiver (0 = off), gets the same /v2/... messages
         "gaze_gain": 1.0,            # >1 exaggerates eye movement on the avatar
         "max_gaze_deg": 45.0,        # avatar gaze at full deflection (EyeLeftX = 1)
         "gaze_min_cutoff": 1.2,      # One Euro filter: lower = smoother when still
@@ -73,6 +75,8 @@ DEFAULTS = {
         "invert_y": False,           # flip if the avatar looks down when you look up
         "expression_link": 0.75,     # squint/wide: 0 = each eye on its own, 1 = always the same
         "wide_lid_boost": 0.3,       # eye wide is sent as eyelid above 1 (EyeTrackVR module)
+        "brow_link": 0.6,
+        "brow_gain": 1.0,
         "squint_gain": 1.0,
         "wide_gain": 1.0,
     },

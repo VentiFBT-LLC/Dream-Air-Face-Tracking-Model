@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 NAN = float("nan")
-LABELS = ("openness_l", "openness_r", "squint", "wide")
+LABELS = ("openness_l", "openness_r", "squint", "wide", "brow_up", "brow_down")
 
 
 def _interp(keys, f):
@@ -42,6 +42,8 @@ class Step:
     openness_r: float = NAN
     squint: float = 0.0
     wide: float = 0.0
+    brow_up: float = 0.0          # eyebrows raised (NaN = unknown)
+    brow_down: float = 0.0        # eyebrows lowered / frown
     gaze_valid_l: float = 1.0
     gaze_valid_r: float = 1.0
     # ramps: label name -> [(fraction of the recorded part, value), ...]
@@ -114,15 +116,17 @@ def eyelid_block(rc, rng):
     gy, gp = rc["grid_yaw_deg"] * 0.6, rc["grid_pitch_deg"] * 0.6
     c = (0.0, 0.0)
 
-    def hold(phase, text, ol, orr, squint=0.0, wide=0.0, target=c, beep=True, dur=d, gl=1.0, gr=1.0):
+    def hold(phase, text, ol, orr, squint=0.0, wide=0.0, target=c, beep=True, dur=d, gl=1.0, gr=1.0,
+             brow_up=0.0, brow_down=0.0):
         return Step(kind="eyelid", phase=phase, duration=s + dur, settle=s, text=text, target=target,
                     openness_l=ol, openness_r=orr, squint=squint, wide=wide, gaze_valid_l=gl, gaze_valid_r=gr,
-                    beep_start=beep, beep_end=beep)
+                    brow_up=brow_up, brow_down=brow_down, beep_start=beep, beep_end=beep)
 
     items = [
         hold("open_relaxed", "Eyes relaxed and open. Look at the dot.", 1.0, 1.0, beep=False),
         hold("closed", "Gently CLOSE BOTH eyes. Open them at the beep.", 0.0, 0.0),
-        hold("closed_tight", "Close both eyes TIGHTLY. Open them at the beep.", 0.0, 0.0, squint=1.0),
+        hold("closed_tight", "Close both eyes TIGHTLY. Open them at the beep.", 0.0, 0.0, squint=1.0,
+             brow_down=NAN),
         hold("half_closed", "Half-close both eyes and keep looking at the dot.", 0.5, 0.5),
         hold("wink_left", "Close your LEFT eye only. Open it at the beep.", 0.0, 1.0),
         hold("wink_right", "Close your RIGHT eye only. Open it at the beep.", 1.0, 0.0),
@@ -134,9 +138,15 @@ def eyelid_block(rc, rng):
     # squint and wide while looking in different directions, so they aren't confused with gaze
     for tgt in (c, (-gy, 0.0), (gy, 0.0), (0.0, -gp)):
         items.append(hold("squint", "SQUINT while looking at the dot. Relax at the beep.", NAN, NAN,
-                          squint=1.0, target=tgt))
+                          squint=1.0, target=tgt, brow_up=NAN, brow_down=NAN))
         items.append(hold("wide", "WIDEN your eyes while looking at the dot. Relax at the beep.", 1.0, 1.0,
-                          wide=1.0, target=tgt))
+                          wide=1.0, target=tgt, brow_up=NAN, brow_down=NAN))
+    # eyebrows (keep the eyes normally open)
+    for tgt in (c, (0.0, -gp)):
+        items.append(hold("brow_up", "RAISE your EYEBROWS, eyes normally open. Relax at the beep.", NAN, NAN,
+                          wide=NAN, target=tgt, brow_up=1.0))
+        items.append(hold("brow_down", "FROWN: pull your eyebrows DOWN and together. Relax at the beep.", NAN, NAN,
+                          squint=NAN, target=tgt, brow_down=1.0))
     rng.shuffle(items)
 
     ramp_s = rc.get("ramp_seconds", 6.0)
@@ -148,13 +158,18 @@ def eyelid_block(rc, rng):
         Step(kind="ramp", phase="slow_squint", duration=s + ramp_s, settle=s, target=c,
              text="SLOWLY squint harder until the beep, then SLOWLY relax until the next beep.",
              say="Slowly squint harder, starting at the beep.", say_mid="Now slowly relax.",
-             openness_l=NAN, openness_r=NAN,
+             openness_l=NAN, openness_r=NAN, brow_up=NAN, brow_down=NAN,
              ramps={"squint": [(0, 0.0), (0.5, 1.0), (1, 0.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
         Step(kind="ramp", phase="slow_wide", duration=s + ramp_s, settle=s, target=c,
              text="SLOWLY widen your eyes until the beep, then SLOWLY relax until the next beep.",
              say="Slowly widen your eyes, starting at the beep.", say_mid="Now slowly relax.",
-             openness_l=1.0, openness_r=1.0,
+             openness_l=1.0, openness_r=1.0, brow_up=NAN, brow_down=NAN,
              ramps={"wide": [(0, 0.0), (0.5, 1.0), (1, 0.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
+        Step(kind="ramp", phase="slow_brow", duration=s + ramp_s, settle=s, target=c,
+             text="SLOWLY raise your eyebrows until the beep, then SLOWLY lower them until the next beep.",
+             say="Slowly raise your eyebrows, starting at the beep.", say_mid="Now slowly lower them.",
+             openness_l=NAN, openness_r=NAN, wide=NAN,
+             ramps={"brow_up": [(0, 0.0), (0.5, 1.0), (1, 0.0)]}, beeps_at=[0.5], beep_start=True, beep_end=True),
     ]
     items += ramps
     items.append(Step(kind="eyelid", phase="blink_natural", duration=s + rc["blink_natural_s"], settle=s,
@@ -178,8 +193,9 @@ def build_protocol(rc, quick=False):
                       text="Next: eyelid prompts. When your eyes are closed, listen for the beeps."))
     block = eyelid_block(rc, rng)
     if quick:
-        keep = [next(b for b in block if b.phase == "squint"), next(b for b in block if b.phase == "wide")]
-        block = [b for b in block if b.phase not in ("squint", "wide") or b in keep]
+        multi = ("squint", "wide", "brow_up", "brow_down")
+        keep = [next(b for b in block if b.phase == ph) for ph in multi]
+        block = [b for b in block if b.phase not in multi or b in keep]
     steps += block
     steps.append(Step(kind="message", phase="break", duration=3.0, record=False, text="Last part: a few more dots."))
     steps += gaze_grid(rc, rng, cols=3, rows=3, tag="grid_check")

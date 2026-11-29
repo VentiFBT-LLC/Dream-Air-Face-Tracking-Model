@@ -243,7 +243,8 @@ class App:
                  ("squint_l", "Left squint", 0, 1), ("squint_r", "Right squint", 0, 1),
                  ("wide_l", "Left wide", 0, 1), ("wide_r", "Right wide", 0, 1),
                  ("left_yaw", "Gaze left/right", -40, 40), ("left_pitch", "Gaze up/down", -35, 35),
-                 ("vergence", "Vergence °", -2, 8), ("pupil_l", "Pupil size", 0, 1)]
+                 ("vergence", "Vergence °", -2, 8), ("pupil_l", "Pupil size", 0, 1),
+                 ("brow_up_l", "Brows up", 0, 1), ("brow_down_l", "Brows down", 0, 1)]
         for i, (k, label, lo, hi) in enumerate(names):
             self.bars[k] = Bar(bars, label, i % 5, (i // 5) * 3, lo, hi,
                                "#80e080" if k.startswith("open") else "#5fb0ff")
@@ -362,7 +363,7 @@ class App:
             self.live_state.configure(text="Waiting for a trained model (Train tab)...")
             return
         port = self.cfg["live"]["osc_port"]
-        self.live_state.configure(text=f"Running at {fps:.0f} Hz, sending to VRCFT (port {port}).")
+        self.live_state.configure(text=f"Running at {fps:.0f} Hz, sending to VRCFT (Dream Air module + EyeTrackVR port {port}).")
         for k, b in self.bars.items():
             b.set(state.get(k))
 

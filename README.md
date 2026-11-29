@@ -17,7 +17,10 @@ If Windows SmartScreen warns, click **More info → Run anyway**.
 1. **SRanibro**: Settings → Output → tick **Enable HTTP output** (it must keep running in the background).
    Close PimaxEVO (it blocks the cameras). Only one SRanibro window.
 2. **VRCFaceTracking**:
-   - Module Registry → install **EyeTrackVR** (ETVR) module.
+   - The build installs our own **Dream Air Eye Tracking** module (gaze, eyelids, wide, squint, pupils,
+     eyebrows). Close VRCFaceTracking before building, restart it after. If it doesn't appear, use
+     Module Registry → Install Module from .zip → `App\DreamAirVRCFTModule.zip`.
+   - Once it works, uninstall the EyeTrackVR (ETVR) module so they don't compete for the eyes.
    - Remove/disable SRanibro's VRCFT module, so two things don't send eyes.
    - Mouth: keep using Baballonia with the Babble module as before.
 

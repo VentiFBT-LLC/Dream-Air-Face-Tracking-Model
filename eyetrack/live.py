@@ -149,14 +149,18 @@ class Predictor:
             return {}
         u8 = np.stack([prep_u8(grays[e], e, self.size) for e in eyes])
         x = to_input(u8, [0.0 if e == "left" else 1.0 for e in eyes])
-        gaze, logvar, op, sq, wd = self.sess.run(None, {"input": x})
+        res = self.sess.run(None, {"input": x})
+        gaze, logvar, op, sq, wd = res[:5]
+        bu = res[5] if len(res) > 5 else np.zeros_like(op)
+        bd = res[6] if len(res) > 6 else np.zeros_like(op)
         out = {}
         for i, e in enumerate(eyes):
             yaw, pitch = float(gaze[i, 0]) * self.scale, float(gaze[i, 1]) * self.scale
             if e == "right":
                 yaw = -yaw
             out[e] = {"yaw": yaw, "pitch": pitch, "logvar": float(np.mean(logvar[i])),
-                      "open": float(op[i, 0]), "squint": float(sq[i, 0]), "wide": float(wd[i, 0])}
+                      "open": float(op[i, 0]), "squint": float(sq[i, 0]), "wide": float(wd[i, 0]),
+                      "brow_up": float(bu[i, 0]), "brow_down": float(bd[i, 0])}
         return out
 
 
@@ -215,7 +219,8 @@ class PostProcessor:
                   for k in ("yaw", "pitch", "l_yaw", "l_pitch", "r_yaw", "r_pitch")}
         self.fv = OneEuro(0.5, 0.0)
         self.fl = {k: OneEuro(lc["lid_min_cutoff"], lc["lid_beta"])
-                   for k in ("squint_l", "squint_r", "wide_l", "wide_r")}
+                   for k in ("squint_l", "squint_r", "wide_l", "wide_r",
+                             "brow_up_l", "brow_up_r", "brow_down_l", "brow_down_r")}
         for k in ("open_l", "open_r"):
             self.fl[k] = LidFilter(lc["lid_min_cutoff"], lc["lid_beta"], close_below=lc["blink_close_below"])
         self.held = (0.0, 0.0)
@@ -279,8 +284,8 @@ class PostProcessor:
         # side) follows the good one instead of doing its own thing
         conf = {e: (w[e] + 0.05) for e in EYES}
         avg = {}
-        for k in ("squint", "wide"):
-            num = sum(conf[e] * p[e][k] for e in EYES if e in p)
+        for k in ("squint", "wide", "brow_up", "brow_down"):
+            num = sum(conf[e] * p[e].get(k, 0.0) for e in EYES if e in p)
             den = sum(conf[e] for e in EYES if e in p)
             avg[k] = num / den if den > 0 else 0.0
         link = lc.get("expression_link", 0.75)
@@ -300,7 +305,36 @@ class PostProcessor:
             out[f"open_{s}"] = float(np.clip(self.fl[f"open_{s}"](o[e], t), 0, 1))
             out[f"squint_{s}"] = float(np.clip(self.fl[f"squint_{s}"](sq, t), 0, 1))
             out[f"wide_{s}"] = float(np.clip(self.fl[f"wide_{s}"](wd, t), 0, 1))
+            blink = lc.get("brow_link", 0.6)
+            bu = p.get(e, {}).get("brow_up", 0.0)
+            bd = p.get(e, {}).get("brow_down", 0.0)
+            bu = float(np.clip((bu + blink * (avg["brow_up"] - bu)) * lc.get("brow_gain", 1.0), 0, 1))
+            bd = float(np.clip((bd + blink * (avg["brow_down"] - bd)) * lc.get("brow_gain", 1.0), 0, 1))
+            if bu > bd:
+                bd = 0.0
+            else:
+                bu = 0.0
+            out[f"brow_up_{s}"] = float(np.clip(self.fl[f"brow_up_{s}"](bu, t), 0, 1))
+            out[f"brow_down_{s}"] = float(np.clip(self.fl[f"brow_down_{s}"](bd, t), 0, 1))
         return out
+
+
+def to_dreamair_packet(out, lc):
+    """Binary packet for our own VRCFT module (vrcft-module/DreamAirModule.cs)."""
+    import struct
+    g = lc["gaze_gain"]
+    sx = -1.0 if lc.get("invert_x") else 1.0
+    sy = -1.0 if lc.get("invert_y") else 1.0
+
+    def vec(yaw, pitch):
+        y, p = math.radians(max(-80, min(80, g * yaw))), math.radians(max(-80, min(80, g * pitch)))
+        return sx * math.cos(p) * math.sin(y), sy * math.sin(p)
+    lx, ly = vec(out["left_yaw"], out["left_pitch"])
+    rx, ry = vec(out["right_yaw"], out["right_pitch"])
+    vals = [lx, ly, rx, ry, out["open_l"], out["open_r"], out["wide_l"], out["wide_r"],
+            out["squint_l"], out["squint_r"], out.get("pupil_l", 0.5), out.get("pupil_r", 0.5),
+            out.get("brow_up_l", 0.0), out.get("brow_up_r", 0.0), out.get("brow_down_l", 0.0), out.get("brow_down_r", 0.0)]
+    return b"DAET" + struct.pack("<I", 1) + struct.pack("<16f", *[float(v) for v in vals])
 
 
 def to_etvr(out, lc):
@@ -340,6 +374,7 @@ class LiveTracker:
         self.pupils = {e: PupilMeter() for e in EYES}
         self.osc = OscSender(self.lc["osc_host"], self.lc["osc_port"])
         self.extra = OscSender(self.lc["osc_host"], self.lc["osc_extra_port"]) if self.lc.get("osc_extra_port") else None
+        self.module = OscSender("127.0.0.1", self.lc.get("module_port", 8890))  # plain UDP to our VRCFT module
         self.state = {}
         self.raw = {}
         self.fps = 0.0
@@ -387,6 +422,7 @@ class LiveTracker:
         if self._thread:
             self._thread.join(timeout=3)
         self.osc.close()
+        self.module.close()
         if self.extra:
             self.extra.close()
 
@@ -445,6 +481,12 @@ class LiveTracker:
                 self._snapshot(grays, raw, out)
 
     def _send(self, out):
+        try:
+            self.module.sock.sendto(to_dreamair_packet(out, self.lc), self.module.addr)
+        except OSError:
+            pass
+        if not self.lc.get("send_etvr", True):
+            return
         vals = to_etvr(out, self.lc)
         for k, v in vals.items():
             self.osc.send(f"/avatar/parameters/v2/{k}", v)
