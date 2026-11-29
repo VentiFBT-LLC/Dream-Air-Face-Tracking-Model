@@ -11,7 +11,12 @@ else:                                       # running from source
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
+CONFIG_VERSION = 2
+# settings whose defaults changed; an older config.json gets these reset to the new defaults
+_UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"), ("recorder", "ramp_seconds")]}
+
 DEFAULTS = {
+    "config_version": CONFIG_VERSION,
     "stream": {
         "left_url": "http://127.0.0.1:5556/left.mjpg",
         "right_url": "http://127.0.0.1:5556/right.mjpg",
@@ -96,6 +101,18 @@ def load_config(path=None):
     if path.exists():
         with open(path, "r", encoding="utf-8") as f:
             user = json.load(f)
+        old = user.get("config_version", 1)
+        if old < CONFIG_VERSION:
+            for v in range(old + 1, CONFIG_VERSION + 1):
+                for section, key in _UPGRADED.get(v, []):
+                    user.get(section, {}).pop(key, None)
+            merged = _merge(DEFAULTS, user)
+            merged["config_version"] = CONFIG_VERSION
+            try:
+                path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+            return merged
     return _merge(DEFAULTS, user)
 
 
