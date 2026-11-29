@@ -56,6 +56,43 @@ class OneEuro:
         return self.x
 
 
+class LidFilter:
+    """Eyelid smoothing that never slows down a blink.
+
+    Closing follows the model instantly; opening is smoothed. A quick drop counts as a blink
+    and is shown fully closed for at least `min_closed_s`, so even very fast blinks reach the
+    avatar (VRChat only samples the value now and then).
+    """
+
+    def __init__(self, min_cutoff, beta, drop=0.3, window_s=0.12, min_closed_s=0.09, close_below=0.35):
+        self.open_f = OneEuro(min_cutoff, beta)
+        self.drop, self.window_s, self.min_closed_s, self.close_below = drop, window_s, min_closed_s, close_below
+        self.hist = []
+        self.value = None
+        self.blink_until = 0.0
+        self.in_blink = False
+
+    def __call__(self, x, t):
+        self.hist = [(tt, v) for tt, v in self.hist if t - tt <= self.window_s] + [(t, x)]
+        recent_max = max(v for _, v in self.hist)
+        if (recent_max - x >= self.drop and x < 0.6) or x < self.close_below:
+            if not self.in_blink:
+                self.blink_until = t + self.min_closed_s
+            self.in_blink = True
+        elif self.in_blink and x > 0.5 and t >= self.blink_until:
+            self.in_blink = False
+        if self.in_blink or t < self.blink_until:
+            self.value = 0.0
+            self.open_f.x, self.open_f.t = 0.0, t
+            return 0.0
+        if self.value is not None and x < self.value:
+            self.value = x                     # closing: no lag
+            self.open_f.x, self.open_f.t = x, t
+            return x
+        self.value = self.open_f(x, t)
+        return self.value
+
+
 # --------------------------------------------------------------------------- model
 class Predictor:
     """Runs model.onnx; reloads it automatically when the trainer writes a new one."""
@@ -177,7 +214,9 @@ class PostProcessor:
                   for k in ("yaw", "pitch", "l_yaw", "l_pitch", "r_yaw", "r_pitch")}
         self.fv = OneEuro(0.5, 0.0)
         self.fl = {k: OneEuro(lc["lid_min_cutoff"], lc["lid_beta"])
-                   for k in ("open_l", "open_r", "squint_l", "squint_r", "wide_l", "wide_r")}
+                   for k in ("squint_l", "squint_r", "wide_l", "wide_r")}
+        for k in ("open_l", "open_r"):
+            self.fl[k] = LidFilter(lc["lid_min_cutoff"], lc["lid_beta"], close_below=lc["blink_close_below"])
         self.held = (0.0, 0.0)
         self.vergence = 0.0
         self.wink_frames = {"left": 0, "right": 0}
@@ -263,6 +302,7 @@ def to_etvr(out, lc):
         "EyeRightX": sx * n(out["right_yaw"]), "EyeRightY": sy * n(out["right_pitch"]),
         "EyeLidLeft": out["open_l"], "EyeLidRight": out["open_r"],
         "EyeSquintLeft": out["squint_l"], "EyeSquintRight": out["squint_r"],
+        **({"PupilDilation": 0.5 * (out["pupil_l"] + out["pupil_r"])} if "pupil_l" in out else {}),
     }
 
 
@@ -277,6 +317,8 @@ class LiveTracker:
         self.predictor = Predictor(models, log)
         self.calib = Calibration(models / "calibration.json")
         self.post = PostProcessor(self.lc)
+        from .pupil import PupilMeter
+        self.pupils = {e: PupilMeter() for e in EYES}
         self.osc = OscSender(self.lc["osc_host"], self.lc["osc_port"])
         self.extra = OscSender(self.lc["osc_host"], self.lc["osc_extra_port"]) if self.lc.get("osc_extra_port") else None
         self.state = {}
@@ -341,6 +383,9 @@ class LiveTracker:
                 y, p = self.calib.gaze(e, v["yaw"], v["pitch"])
                 cal[e] = dict(v, yaw=y, pitch=p, open=self.calib.openness(e, v["open"]))
             out = self.post(cal, t)
+            if self.lc.get("pupils", True):
+                for e, side in (("left", "l"), ("right", "r")):
+                    out[f"pupil_{side}"] = self.pupils[e].update(grays.get(e), out[f"open_{side}"])
             if not self.paused_output:
                 self._send(out)
             times.append(t)

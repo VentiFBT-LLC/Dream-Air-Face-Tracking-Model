@@ -11,9 +11,10 @@ else:                                       # running from source
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 # settings whose defaults changed; an older config.json gets these reset to the new defaults
-_UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"), ("recorder", "ramp_seconds")]}
+_UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"), ("recorder", "ramp_seconds")],
+             3: [("live", "lid_min_cutoff"), ("live", "lid_beta")]}
 
 DEFAULTS = {
     "config_version": CONFIG_VERSION,
@@ -61,8 +62,9 @@ DEFAULTS = {
         "max_gaze_deg": 45.0,        # avatar gaze at full deflection (EyeLeftX = 1)
         "gaze_min_cutoff": 1.2,      # One Euro filter: lower = smoother when still
         "gaze_beta": 0.04,           # One Euro filter: higher = less lag on fast moves
-        "lid_min_cutoff": 4.0,
-        "lid_beta": 0.3,
+        "lid_min_cutoff": 6.0,
+        "lid_beta": 1.0,
+        "pupils": True,              # measure pupil size from the image -> PupilDilation
         "blink_close_below": 0.35,   # openness below this counts as closed (gaze is held)
         "wink_enabled": True,
         "lid_link": 0.65,            # how strongly both lids are pulled together (0 = independent)
