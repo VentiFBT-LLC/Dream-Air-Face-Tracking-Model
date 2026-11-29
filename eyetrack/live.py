@@ -135,6 +135,13 @@ class Predictor:
         except Exception as exc:  # file may be mid-write; try again shortly
             self.log(f"Couldn't load the model yet ({exc}).")
             return False
+        new_err = (meta.get("metrics") or {}).get("gaze_err_deg")
+        old_err = (self.meta.get("metrics") or {}).get("gaze_err_deg") if self.sess is not None else None
+        if old_err and new_err and new_err > 3.0 and new_err > 1.5 * old_err:
+            # safety net: never switch to a model that is clearly worse than the one running
+            self.mtime = m
+            self.log(f"Ignored a new model that is worse (gaze error {new_err:.1f}° vs {old_err:.1f}°).")
+            return False
         self.sess, self.meta, self.mtime = sess, meta, m
         self.size = int(meta.get("input_size", 112))
         self.scale = float(meta.get("gaze_scale_deg", 20.0))
@@ -156,6 +163,8 @@ class Predictor:
         out = {}
         for i, e in enumerate(eyes):
             yaw, pitch = float(gaze[i, 0]) * self.scale, float(gaze[i, 1]) * self.scale
+            if not (np.isfinite(yaw) and np.isfinite(pitch)) or abs(yaw) > 70 or abs(pitch) > 70:
+                continue   # nonsense output (e.g. no eye in view): treat this eye as not seen
             if e == "right":
                 yaw = -yaw
             out[e] = {"yaw": yaw, "pitch": pitch, "logvar": float(np.mean(logvar[i])),
@@ -606,6 +615,8 @@ class LiveTracker:
             A = Calibration.fit(s["pred"], s["true"])
             open_ref = float(np.median(s["open"])) if s["open"] else 1.0
             closed_ref = float(np.median(s["closed"])) if s["closed"] else 0.0
+            if closed_ref > 0.35:  # eye didn't read as closed (late / not fully closed): keep the model's own scale
+                closed_ref = 0.0
             if open_ref - closed_ref < 0.3:  # model didn't see a clear difference: don't rescale
                 open_ref, closed_ref = 1.0, 0.0
             new[e] = {"A": A, "open_ref": open_ref, "closed_ref": closed_ref}

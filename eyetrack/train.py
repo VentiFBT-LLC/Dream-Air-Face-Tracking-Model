@@ -226,6 +226,17 @@ def phase_scores(model, X, Y, E, device, bs=1024):
     return {ph: float(np.mean(v)) for ph, v in errs.items() if len(v) >= 20}
 
 
+def score_of(m):
+    """One number to compare models (lower is better): gaze degrees + eyelid/squint/wide/brow errors."""
+    if not m or m.get("gaze_err_deg") is None:
+        return 99.0
+    s = m["gaze_err_deg"]
+    for k, w in (("openness_err", 10), ("squint_err", 5), ("wide_err", 5), ("brow_up_err", 3), ("brow_down_err", 3)):
+        if m.get(k) is not None:
+            s += w * m[k]
+    return s
+
+
 def describe(m):
     def f(v, fmt):
         return "n/a" if v is None else fmt.format(v)
@@ -402,7 +413,9 @@ def train(args):
     Eu = np.zeros((0,), np.float32)
     play_pending = 0
     model = EyeNet(args.width, args.size).to(device)
-    ckpt_path = out_dir / "checkpoint.pt"
+    ckpt_path = out_dir / "checkpoint.pt"          # best model so far (what model.onnx was made from)
+    last_path = out_dir / "checkpoint_last.pt"     # latest weights, even if worse
+    continued = False
     if ckpt_path.exists() and not args.fresh:
         try:
             ck = torch.load(ckpt_path, map_location=device)
@@ -416,6 +429,7 @@ def train(args):
                         t[:v.shape[0]] = v
                         keep[k] = t
                 model.load_state_dict(keep, strict=False)
+                continued = True
                 print("Continuing from the last trained model.", flush=True)
         except Exception as exc:
             print(f"Couldn't load the old checkpoint ({exc}); starting fresh.", flush=True)
@@ -463,8 +477,16 @@ def train(args):
             continue
 
         # cosine learning rate over the planned epochs, restarted when new data comes in
+        if best is None and continued and len(Yva):
+            # the model we continue from is the one to beat: never replace it with something worse
+            m0 = evaluate(model, Xva, Yva, Eva, device)
+            best = score_of(m0)
+            print("Current model: " + describe(m0), flush=True)
         frac = min(1.0, epoch / max(1, total_epochs))
-        lr = args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * frac)))
+        # fine-tuning an already good model: much gentler learning rate, short warm-up
+        base_lr = args.lr * (0.25 if continued else 1.0)
+        warm = min(1.0, (epoch + 1) / 3.0) if continued else 1.0
+        lr = base_lr * warm * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * frac)))
         for g in opt.param_groups:
             g["lr"] = lr
 
@@ -491,8 +513,10 @@ def train(args):
                 eu = torch.from_numpy(Eu[iu]).to(device)
                 xa = to_net(augment(xu, args.aug * 0.3), eu)   # (augment outside autocast: plain floats)
                 xs = to_net(augment(xu, args.aug), eu)
+                model.eval()   # teacher pass must not change the BatchNorm statistics
                 with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
                     ta = [o.float() for o in model(xa)]
+                model.train()
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
                     sb = [o.float() for o in model(xs)]
                 lc = 10.0 * F.smooth_l1_loss(sb[0], ta[0], beta=0.05)
@@ -500,6 +524,8 @@ def train(args):
                     lc = lc + 2.0 * F.smooth_l1_loss(sb[k], ta[k], beta=0.1)
                 loss = loss + args.consistency * lc
                 parts["consistency"] = float(lc.detach())
+            if not torch.isfinite(loss):
+                continue   # never let one bad batch wreck the model
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -515,18 +541,19 @@ def train(args):
         dt = time.perf_counter() - t0
         msg = f"Round {epoch}/{total_epochs} ({dt:.1f}s): " + (describe(metrics) if metrics else "no validation data")
         print(msg, flush=True)
-        score = metrics.get("gaze_err_deg") or 99.0
-        if metrics.get("openness_err") is not None:
-            score += 10 * metrics["openness_err"]
-        improved = best is None or score < best
+        score = score_of(metrics)
+        improved = (best is None or score < best * 0.995) and math.isfinite(score)
         if improved:
             best = score
-        torch.save({"model": model.state_dict(), "size": args.size, "width": args.width}, ckpt_path)
+            torch.save({"model": model.state_dict(), "size": args.size, "width": args.width}, ckpt_path)
+        torch.save({"model": model.state_dict(), "size": args.size, "width": args.width}, last_path)
 
         done = epoch >= total_epochs
         now = time.perf_counter()
         every = args.export_every if args.watch else 0.0
-        if (improved and (now - last_export > every or done)) or (done and last_export == 0):
+        no_model = not (out_dir / "model.onnx").exists()
+        early = (not continued) and epoch < min(8, total_epochs)   # a fresh model is poor at first
+        if improved and not early and (now - last_export > every or done or no_model):
             scores = phase_scores(model, Xva, Yva, Eva, device) if len(Yva) else {}
             weak = [p for p, v in sorted(scores.items(), key=lambda kv: -kv[1]) if v > 1.0 and p != "other"][:4]
             export(model, out_dir, args.size, metrics,
@@ -587,7 +614,7 @@ def main(argv=None):
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--play", default=str(resolve_path(cfg["live"].get("play_dir", "data/play"))),
                     help="frames saved during normal use (no labels); '' to ignore")
-    ap.add_argument("--consistency", type=float, default=1.0)
+    ap.add_argument("--consistency", type=float, default=0.3)
     ap.add_argument("--consistency-min", type=int, default=500)
     ap.add_argument("--play-min", type=int, default=4000, help="new play images before training again")
     ap.add_argument("--play-epochs", type=int, default=6)
