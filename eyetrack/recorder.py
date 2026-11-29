@@ -106,7 +106,7 @@ def make_geometry(rc):
 
 
 def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
-                stop_event=None, log=print, max_seconds=None):
+                stop_event=None, log=print, max_seconds=None, steps=None):
     """Runs one recording session. Returns the session folder, or None if it couldn't start.
 
     readers         (left, right) LatestFrameReader, already started (not stopped here)
@@ -116,7 +116,7 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
     """
     stop_event = stop_event or threading.Event()
     rc = cfg["recorder"]
-    steps = build_protocol(rc, quick=quick)
+    steps = steps or build_protocol(rc, quick=quick)
     geo = make_geometry(rc)
     renderer = Renderer(geo)
     left_r, right_r = readers

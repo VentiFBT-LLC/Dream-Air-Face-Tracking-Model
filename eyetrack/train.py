@@ -155,7 +155,7 @@ def losses(out, y):
         nll = 0.5 * (err * torch.exp(-lv) + lv)
         huber = F.smooth_l1_loss(gaze[gmask], yaw_pitch[gmask], beta=0.05, reduction="none")
         total = total + (nll.mean() * 0.5 + huber.mean() * 10.0)
-        parts["gaze"] = float(huber.mean())
+        parts["gaze"] = float(huber.mean().detach())
     for name, pred, col, w in (("open", op, 2, 3.0), ("squint", sq, 3, 1.5), ("wide", wd, 4, 1.5),
                                ("brow_up", bu, 8, 1.0), ("brow_down", bd, 9, 1.0)):
         t = y[:, col]
@@ -163,7 +163,7 @@ def losses(out, y):
         if m.any():
             l = F.smooth_l1_loss(pred[m, 0], t[m].clamp(0, 1), beta=0.1)
             total = total + w * l
-            parts[name] = float(l)
+            parts[name] = float(l.detach())
     return total, parts
 
 
@@ -202,6 +202,30 @@ def evaluate(model, X, Y, E, device, bs=1024):
             "brow_up_err": mean(bu_err), "brow_down_err": mean(bd_err)}
 
 
+@torch.no_grad()
+def phase_scores(model, X, Y, E, device, bs=1024):
+    """How hard each kind of prompt still is (1.0 = about our target). Used for top-up sessions."""
+    from .dataset import PHASES
+    model.eval()
+    errs = {}
+    for i in range(0, len(X), bs):
+        xb = torch.from_numpy(X[i:i + bs]).to(device).float().unsqueeze(1) / 255.0
+        eb = torch.from_numpy(E[i:i + bs]).to(device)
+        g, lv, op, sq, wd, bu, bd = [o.float().cpu().numpy() for o in model(to_net(xb, eb))]
+        y = Y[i:i + bs]
+        for j in range(len(y)):
+            ph = PHASES[int(y[j, 7])] if 0 <= int(y[j, 7]) < len(PHASES) else "other"
+            terms = []
+            if y[j, 6] > 0.5 and not np.isnan(y[j, 0:2]).any():
+                terms.append(float(np.hypot(*(g[j] * GAZE_SCALE - y[j, 0:2]))) / 2.0)   # 2 deg target
+            for col, pred, tgt in ((2, op, 0.08), (3, sq, 0.08), (4, wd, 0.08), (8, bu, 0.1), (9, bd, 0.1)):
+                if not np.isnan(y[j, col]):
+                    terms.append(abs(float(pred[j, 0]) - float(y[j, col])) / tgt)
+            if terms:
+                errs.setdefault(ph, []).append(max(terms))
+    return {ph: float(np.mean(v)) for ph, v in errs.items() if len(v) >= 20}
+
+
 def describe(m):
     def f(v, fmt):
         return "n/a" if v is None else fmt.format(v)
@@ -215,21 +239,50 @@ def describe(m):
 
 # --------------------------------------------------------------------------- data
 class Data:
-    def __init__(self, data_dir, size, ipd_mm, val_session=True):
+    def __init__(self, data_dir, size, ipd_mm, val_session=True, play_dir=None, play_max=40000):
         self.data_dir = data_dir
+        self.play_dir = play_dir
+        self.play_max = play_max
         self.size = size
         self.ipd_mm = ipd_mm
         self.sessions = {}
+        self.play = {}
         self.val_session = val_session
 
     def refresh(self):
+        """Returns (new labelled images, new unlabelled play images)."""
         added = 0
         for folder in find_sessions(self.data_dir):
             sd = self.sessions.get(folder.name)
             if sd is None:
                 sd = self.sessions[folder.name] = SessionData(folder, self.size, self.ipd_mm)
             added += sd.update()
-        return added
+        added_u = 0
+        if self.play_dir:
+            folders = find_sessions(self.play_dir)
+            names = {f.name for f in folders}
+            for gone in [n for n in self.play if n not in names]:
+                del self.play[gone]
+            for folder in folders:
+                sd = self.play.get(folder.name)
+                if sd is None:
+                    sd = self.play[folder.name] = SessionData(folder, self.size, self.ipd_mm)
+                added_u += sd.update()
+        return added, added_u
+
+    def unlabelled(self):
+        """Images from normal use (no answers): newest first, capped."""
+        ims, eyes = [], []
+        for n in sorted(self.play, reverse=True):
+            im, lb, _ = self.play[n].arrays()
+            if len(im):
+                ims.append(im)
+                eyes.append(lb[:, 5])
+            if sum(len(i) for i in ims) >= self.play_max:
+                break
+        if not ims:
+            return np.zeros((0, self.size, self.size), np.uint8), np.zeros((0,), np.float32)
+        return np.concatenate(ims)[:self.play_max], np.concatenate(eyes)[:self.play_max].astype(np.float32)
 
     def split(self, seed=0):
         """Train / validation arrays. Validation = the newest complete session if there are 2+,
@@ -338,7 +391,16 @@ def train(args):
 
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    data = Data(args.data, args.size, args.ipd)
+    data = Data(args.data, args.size, args.ipd, play_dir=args.play or None)
+    if args.gentle and sys.platform == "win32":
+        try:  # background mode: lower priority so games stay smooth
+            import ctypes
+            ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+        except Exception:
+            pass
+    Xu = np.zeros((0, args.size, args.size), np.uint8)
+    Eu = np.zeros((0,), np.float32)
+    play_pending = 0
     model = EyeNet(args.width, args.size).to(device)
     ckpt_path = out_dir / "checkpoint.pt"
     if ckpt_path.exists() and not args.fresh:
@@ -372,7 +434,13 @@ def train(args):
         if stop_file.exists():
             print("Stop requested.", flush=True)
             break
-        new = data.refresh()
+        new, new_u = data.refresh()
+        play_pending += new_u
+        if (new_u and len(Xu) == 0) or play_pending > 2000:
+            Xu, Eu = data.unlabelled()
+            if args.watch and play_pending > 2000 and epoch >= total_epochs - 1:
+                total_epochs = epoch + args.play_epochs
+            play_pending = 0
         if new or need_split:
             (Xtr, Ytr), (Xva, Yva), val_names = data.split()
             need_split = False
@@ -405,6 +473,7 @@ def train(args):
         sums = {}
         idx_all = rng.choice(len(Ytr), size=steps_per_epoch * args.batch_size, p=weights)
         for s in range(steps_per_epoch):
+            t_step = time.perf_counter()
             idx = idx_all[s * args.batch_size:(s + 1) * args.batch_size]
             xb = torch.from_numpy(Xtr[idx]).to(device, non_blocking=True).float().unsqueeze(1) / 255.0
             yb = torch.from_numpy(Ytr[idx]).to(device, non_blocking=True)
@@ -414,12 +483,31 @@ def train(args):
                 out = model(to_net(xb, eb))
             out = tuple(o.float() for o in out)
             loss, parts = losses(out, yb)
+            if args.consistency > 0 and len(Xu) >= args.consistency_min:
+                # images from normal use: two different distortions of the same picture should give the
+                # same answer -> steadier tracking for headset positions / lighting not in the recordings
+                iu = rng.integers(0, len(Xu), size=args.batch_size // 2)
+                xu = torch.from_numpy(Xu[iu]).to(device).float().unsqueeze(1) / 255.0
+                eu = torch.from_numpy(Eu[iu]).to(device)
+                with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    ta = [o.float() for o in model(to_net(augment(xu, args.aug * 0.3), eu))]
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    sb = [o.float() for o in model(to_net(augment(xu, args.aug), eu))]
+                lc = 10.0 * F.smooth_l1_loss(sb[0], ta[0], beta=0.05)
+                for k in (2, 3, 4, 5, 6):
+                    lc = lc + 2.0 * F.smooth_l1_loss(sb[k], ta[k], beta=0.1)
+                loss = loss + args.consistency * lc
+                parts["consistency"] = float(lc.detach())
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
             for k, v in parts.items():
                 sums[k] = sums.get(k, 0.0) + v
+            if args.gentle:
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                time.sleep(min(0.5, 2.0 * (time.perf_counter() - t_step)))  # use ~1/3 of the GPU at most
         epoch += 1
         metrics = evaluate(model, Xva, Yva, Eva, device) if len(Yva) else {}
         dt = time.perf_counter() - t0
@@ -437,9 +525,12 @@ def train(args):
         now = time.perf_counter()
         every = args.export_every if args.watch else 0.0
         if (improved and (now - last_export > every or done)) or (done and last_export == 0):
+            scores = phase_scores(model, Xva, Yva, Eva, device) if len(Yva) else {}
+            weak = [p for p, v in sorted(scores.items(), key=lambda kv: -kv[1]) if v > 1.0 and p != "other"][:4]
             export(model, out_dir, args.size, metrics,
                    {"train_images": int(len(Ytr)), "val_images": int(len(Yva)), "epoch": epoch,
-                    "sessions": sorted(data.sessions)}, device)
+                    "sessions": sorted(data.sessions), "play_images": int(len(Xu)),
+                    "phase_scores": scores, "weak_phases": weak}, device)
             last_export = now
             print("Saved model.onnx (live tracking picks it up automatically).", flush=True)
         write_status(out_dir, state="training", epoch=epoch, total_epochs=total_epochs, metrics=metrics,
@@ -452,10 +543,18 @@ def train(args):
             # wait for new data
             while not stop_file.exists():
                 time.sleep(3)
-                if data.refresh():
+                new, new_u = data.refresh()
+                play_pending += new_u
+                if new:
                     need_split = True
                     total_epochs = epoch + args.watch_epochs
                     print("New recordings found - training more.", flush=True)
+                    break
+                if play_pending >= args.play_min:
+                    Xu, Eu = data.unlabelled()
+                    play_pending = 0
+                    total_epochs = epoch + args.play_epochs
+                    print(f"Learning from {len(Xu)} images of normal use.", flush=True)
                     break
             else:
                 print("Stop requested.", flush=True)
@@ -484,6 +583,13 @@ def main(argv=None):
     ap.add_argument("--watch", action="store_true")
     ap.add_argument("--fresh", action="store_true", help="ignore the previous checkpoint")
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--play", default=str(resolve_path(cfg["live"].get("play_dir", "data/play"))),
+                    help="frames saved during normal use (no labels); '' to ignore")
+    ap.add_argument("--consistency", type=float, default=1.0)
+    ap.add_argument("--consistency-min", type=int, default=500)
+    ap.add_argument("--play-min", type=int, default=4000, help="new play images before training again")
+    ap.add_argument("--play-epochs", type=int, default=6)
+    ap.add_argument("--gentle", action="store_true", help="background mode: low priority, ~1/3 GPU")
     args = ap.parse_args(argv)
     try:
         return train(args)

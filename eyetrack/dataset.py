@@ -17,6 +17,11 @@ import numpy as np
 
 NAN = float("nan")
 NCOL = 10
+# phase names -> ids stored in label column 7 (used for per-prompt scores and top-up sessions)
+PHASES = ["other", "grid", "grid_check", "pursuit", "open_relaxed", "closed", "closed_tight", "half_closed",
+          "wink_left", "wink_right", "look_down_open", "look_up_open", "squint", "wide", "brow_up", "brow_down",
+          "slow_blink", "slow_squint", "slow_wide", "slow_brow", "blink_natural", "play"]
+PHASE_ID = {p: i for i, p in enumerate(PHASES)}
 
 
 def prep_u8(gray, eye, size):
@@ -160,7 +165,8 @@ class SessionData:
             yaw = pitch = NAN
         self.images.append(prep_u8(gray, eye, self.size))
         self.labels.append(np.array([yaw, pitch, openness, _f(row.get("squint", "")), _f(row.get("wide", "")),
-                                     0.0 if eye == "left" else 1.0, gaze_ok, 0.0,
+                                     0.0 if eye == "left" else 1.0, gaze_ok,
+                                     float(PHASE_ID.get(row.get("phase", ""), 0)),
                                      _f(row.get("brow_up", "")), _f(row.get("brow_down", ""))], np.float32))
         self.groups.append(int(row.get("step_index") or 0))
         return True

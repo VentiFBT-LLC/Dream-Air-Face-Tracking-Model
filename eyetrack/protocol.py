@@ -206,3 +206,36 @@ def build_protocol(rc, quick=False):
 
 def total_seconds(steps):
     return sum(s.duration for s in steps)
+
+
+GAZE_PHASES = {"grid", "grid_check", "pursuit", "look_down_open", "look_up_open"}
+NICE = {"grid": "looking around", "grid_check": "looking around", "pursuit": "following a moving dot",
+        "look_down_open": "looking down", "look_up_open": "looking up", "squint": "squint", "wide": "wide",
+        "brow_up": "eyebrows up", "brow_down": "frown", "closed": "closed eyes", "closed_tight": "tight closed eyes",
+        "half_closed": "half-closed eyes", "wink_left": "left wink", "wink_right": "right wink",
+        "slow_blink": "slow blink", "slow_squint": "slow squint", "slow_wide": "slow widen",
+        "slow_brow": "slow eyebrow raise", "open_relaxed": "relaxed eyes", "blink_natural": "normal blinking"}
+
+
+def build_topup(rc, weak_phases):
+    """A short session (about 2 minutes) that practises only what the model is still worst at."""
+    rng = random.Random()
+    weak = [p for p in weak_phases if p in NICE] or ["grid", "squint", "wide"]
+    names = ", ".join(dict.fromkeys(NICE[p] for p in weak))
+    steps = [Step(kind="message", phase="intro", duration=6.0, record=False,
+                  text=f"Top-up session: {names}. Move only your eyes.", say=f"Top up session. {names}.")]
+    if any(p in GAZE_PHASES for p in weak):
+        steps += gaze_grid(rc, rng, cols=5, rows=4)
+        steps += pursuit(dict(rc, pursuit_seconds=12.0))
+    block = eyelid_block(rc, rng)
+    chosen = [b for b in block if b.phase in weak]
+    # always keep a couple of plain open-eye prompts so the model doesn't drift toward the weak ones
+    chosen += [b for b in block if b.phase == "open_relaxed"]
+    rng.shuffle(chosen)
+    if chosen:
+        steps.append(Step(kind="message", phase="break", duration=3.0, record=False,
+                          text="Next: eyelid prompts. Listen for the beeps."))
+        steps += chosen
+    steps += gaze_grid(rc, rng, cols=3, rows=3, tag="grid_check")
+    steps.append(Step(kind="message", phase="done", duration=3.0, record=False, text="Done!"))
+    return steps

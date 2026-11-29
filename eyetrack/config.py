@@ -79,6 +79,14 @@ DEFAULTS = {
         "wide_lid_boost": 0.3,       # eye wide is sent as eyelid above 1 (EyeTrackVR module)
         "brow_link": 0.6,
         "brow_gain": 1.0,
+        "auto_eyelids": True,        # keep adapting the "fully open" level while playing
+        "auto_drift": True,          # slowly keep average gaze where it was after calibration
+        "drift_max_deg": 3.0,
+        "slip_warn_px": 7.0,         # headset moved this much (camera pixels) -> ask for quick calibrate
+        "save_play_frames": True,    # keep some camera frames from normal use for background training
+        "play_dir": "data/play",
+        "play_keep_frames": 60000,
+        "background_training": True, # train gently in the background while live tracking runs
         "squint_gain": 1.0,
         "wide_gain": 1.0,
     },

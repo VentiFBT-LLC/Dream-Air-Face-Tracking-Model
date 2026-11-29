@@ -387,6 +387,17 @@ class LiveTracker:
         self.paused_output = False
         self._last_snap = 0.0
         self.snap_dir = models
+        from .autocal import AutoLids, DriftCorrector, PlaySaver, SlipDetector
+        self.autolids = AutoLids(self.calib)
+        self.drift = DriftCorrector(max_deg=self.lc.get("drift_max_deg", 3.0))
+        self.slip = SlipDetector(warn_px=self.lc.get("slip_warn_px", 7.0))
+        self.saver = None
+        if self.lc.get("save_play_frames", True):
+            try:
+                self.saver = PlaySaver(resolve_path(self.lc.get("play_dir", "data/play")),
+                                       keep_frames=self.lc.get("play_keep_frames", 60000), log=log)
+            except Exception as exc:
+                log(f"Not saving play frames: {exc}")
 
     def _snapshot(self, grays, raw, out):
         """Writes live_snapshot.jpg + live_values.json once a second (for checking remotely)."""
@@ -426,6 +437,8 @@ class LiveTracker:
             self._thread.join(timeout=3)
         self.osc.close()
         self.module.close()
+        if self.saver is not None:
+            self.saver.close()
         if self.extra:
             self.extra.close()
 
@@ -470,6 +483,23 @@ class LiveTracker:
                 y, p = self.calib.gaze(e, v["yaw"], v["pitch"])
                 cal[e] = dict(v, yaw=y, pitch=p, open=self.calib.openness(e, v["open"]))
             out = self.post(cal, t)
+            # self-correction while playing
+            opens = {"left": out["open_l"], "right": out["open_r"]}
+            if self.lc.get("auto_eyelids", True):
+                self.autolids.feed(raw, t)
+            if self.lc.get("auto_drift", True):
+                # (without the slider offsets, so moving a slider isn't "corrected" away)
+                fy = 0.5 * (out["left_yaw"] + out["right_yaw"]) - self.lc.get("yaw_offset_deg", 0.0)
+                fp = 0.5 * (out["left_pitch"] + out["right_pitch"]) - self.lc.get("pitch_offset_deg", 0.0)
+                off = self.drift.feed(fy, fp, min(opens.values()) > 0.6, t)
+                for side in ("left", "right"):
+                    out[f"{side}_yaw"] += float(off[0])
+                    out[f"{side}_pitch"] += float(off[1])
+                out["drift_yaw"], out["drift_pitch"] = float(off[0]), float(off[1])
+            out["slip_px"] = self.slip.feed(grays, opens, t)
+            out["headset_moved"] = self.slip.moved
+            if self.saver is not None:
+                self.saver.offer(jpegs, raw, t)
             if self.lc.get("pupils", True):
                 for e, side in (("left", "l"), ("right", "r")):
                     out[f"pupil_{side}"] = self.pupils[e].update(grays.get(e), out[f"open_{side}"])
@@ -519,6 +549,7 @@ class LiveTracker:
         samples = {e: {"pred": [], "true": [], "open": [], "closed": []} for e in EYES}
         self.paused_output = False
         old_calib = json.loads(json.dumps(self.calib.data))
+        slip_refs = []
         # measure with the identity calibration
         self.calib.data = {e: {"A": [[1, 0, 0], [0, 1, 0]], "open_ref": 1.0, "closed_ref": 0.0} for e in EYES}
 
@@ -542,6 +573,8 @@ class LiveTracker:
             say("Quick calibration. Look at each dot.")
             for tgt in points:
                 buf = collect(1.8, 0.8, "Look at the dot.", tgt, "dot")
+                slip_refs.append({e: decode_gray(r.get_latest()[2]) if r.get_latest()[2] is not None else None
+                                  for e, r in self.readers.items()})
                 for e in EYES:
                     vs = buf[e]
                     if len(vs) >= 5:
@@ -581,7 +614,13 @@ class LiveTracker:
             if res:
                 log(f"{e} eye: {len(s['pred'])} dots, remaining error {np.mean(res):.1f}°")
         self.calib.data = new
+        self.autolids.calib = self.calib
         self.calib.save()
+        self.drift.reset(time.perf_counter())
+        if slip_refs:
+            self.slip.clear()
+            for g in slip_refs:
+                self.slip.add_reference(g)
         for f in self.post.f.values():
             f.reset()
         log("Calibration saved.")

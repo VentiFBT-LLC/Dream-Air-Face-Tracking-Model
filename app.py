@@ -204,6 +204,10 @@ class App:
         self.rec_btn.grid(row=3, column=0, sticky="w", padx=6, pady=6)
         self.rec_state = ttk.Label(t, text="")
         self.rec_state.grid(row=3, column=1, sticky="w", padx=6)
+        self.topup_btn = ttk.Button(t, text="Top-up session (about 2 min)", command=self.start_topup)
+        self.topup_btn.grid(row=5, column=0, sticky="w", padx=6, pady=2)
+        self.topup_lbl = ttk.Label(t, text="", wraplength=560, justify="left")
+        self.topup_lbl.grid(row=5, column=1, sticky="w", padx=6)
         ttk.Button(t, text="Open last sample frames", command=self.open_contact_sheet).grid(
             row=4, column=0, sticky="w", padx=6, pady=2)
         self.sessions_lbl = ttk.Label(t, text="")
@@ -293,6 +297,12 @@ class App:
             self._update_train_view()
             n = len([p for p in self.data_dir.iterdir() if (p / "labels.csv").exists()]) if self.data_dir.exists() else 0
             self.sessions_lbl.configure(text=f"{n} session(s) recorded so far.")
+            from eyetrack.protocol import NICE
+            weak = self._weak_phases()
+            self.topup_lbl.configure(text=("Practises what the model is weakest at right now: "
+                                           + ", ".join(dict.fromkeys(NICE.get(p, p) for p in weak)))
+                                     if weak else "Practises the model's weakest spots (none flagged yet: "
+                                     "it does a general touch-up).")
             st = self.vis.status()
             warn = [f"{e.capitalize()}: {', '.join(i)}" for e, i in sorted(st.items()) if i]
             self.eye_warn.configure(text=("No eye visible!\n" + "\n".join(warn)) if warn else "")
@@ -411,7 +421,12 @@ class App:
             self.live_state.configure(text="Waiting for a trained model (Train tab)...")
             return
         port = self.cfg["live"]["osc_port"]
-        self.live_state.configure(text=f"Running at {fps:.0f} Hz, sending to VRCFT (Dream Air module + EyeTrackVR port {port}).")
+        extra = ""
+        if state.get("headset_moved"):
+            extra = "   HEADSET MOVED - press Quick calibrate"
+        elif abs(state.get("drift_yaw", 0)) + abs(state.get("drift_pitch", 0)) > 0.3:
+            extra = f"   auto-correcting drift {state.get('drift_yaw', 0):+.1f}° / {state.get('drift_pitch', 0):+.1f}°"
+        self.live_state.configure(text=f"Running at {fps:.0f} Hz, sending to VRCFT.{extra}")
         for k, b in self.bars.items():
             b.set(state.get(k))
 
@@ -480,11 +495,33 @@ class App:
                                        args=(quick, factory, note, max_seconds), daemon=True)
         self.worker.start()
 
-    def _record_worker(self, quick, factory, note, max_seconds):
+    def _weak_phases(self):
+        try:
+            m = json.loads((self.models_dir / "model_meta.json").read_text(encoding="utf-8"))
+            return m.get("weak_phases") or []
+        except (OSError, ValueError):
+            return []
+
+    def start_topup(self):
+        if self.busy:
+            self.log("Wait for the current recording / calibration to finish first.")
+            return
+        from eyetrack.protocol import build_topup
+        steps = build_topup(self.cfg["recorder"], self._weak_phases())
+        self.stop_event.clear()
+        self.busy = "record"
+        self.rec_btn.configure(text="Stop")
+        self.rec_state.configure(text="Top-up recording... put the headset on.")
+        factory = self._display_factory()
+        self.worker = threading.Thread(target=self._record_worker,
+                                       args=(False, factory, "top-up", None, steps), daemon=True)
+        self.worker.start()
+
+    def _record_worker(self, quick, factory, note, max_seconds, steps=None):
         try:
             folder = run_session(self.cfg, (self.readers["left"], self.readers["right"]), factory, quick=quick,
                                  note=note, ipd=self.cfg["model"]["ipd_mm"], stop_event=self.stop_event,
-                                 log=self.log, max_seconds=max_seconds)
+                                 log=self.log, max_seconds=max_seconds, steps=steps)
             if folder:
                 self.last_folder = folder
                 summarize(folder, log=self.log)
@@ -502,9 +539,11 @@ class App:
             py = str(py)
         else:
             py = sys.executable
-        return [py, "-u", "-m", "eyetrack.train", "--data", str(self.data_dir), "--out", str(self.models_dir)]
+        play = resolve_path(self.cfg["live"].get("play_dir", "data/play"))
+        return [py, "-u", "-m", "eyetrack.train", "--data", str(self.data_dir), "--out", str(self.models_dir),
+                "--play", str(play)]
 
-    def toggle_train(self):
+    def toggle_train(self, gentle=False):
         if self.train_proc is not None and self.train_proc.poll() is None:
             self.models_dir.mkdir(parents=True, exist_ok=True)
             (self.models_dir / "stop_training").write_text("stop", encoding="utf-8")
@@ -514,8 +553,10 @@ class App:
         if cmd is None:
             self.log("The training tools aren't installed. Run 'Build App.bat' again (it installs them).")
             return
-        if self.watch_var.get():
+        if self.watch_var.get() or gentle:
             cmd.append("--watch")
+        if gentle:
+            cmd.append("--gentle")
         if self.fresh_var.get():
             cmd.append("--fresh")
             self.fresh_var.set(False)
@@ -529,7 +570,7 @@ class App:
         except OSError as exc:
             self.log(f"Couldn't start training: {exc}")
             return
-        self.log("Training started.")
+        self.log("Training started" + (" in the background (gentle on the GPU)." if gentle else "."))
         threading.Thread(target=self._pipe_log, args=(self.train_proc,), daemon=True).start()
 
     def _pipe_log(self, proc):
@@ -556,6 +597,9 @@ class App:
             self.live = None
             return
         self.live_btn.configure(text="Stop live tracking")
+        if self.cfg["live"].get("background_training", True) and \
+                (self.train_proc is None or self.train_proc.poll() is not None) and self._trainer_cmd():
+            self.toggle_train(gentle=True)
         self.log("Live tracking started. In VRCFT, use the EyeTrackVR module (and turn off SRanibro's module).")
 
     def _adjust(self, key, var, lbl):

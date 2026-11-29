@@ -41,6 +41,15 @@ degrees (lower is better; Quest Pro is roughly 1.5–2°) and how often open/clo
 each time you put the headset on. Bars show eyelids, squint, wide and gaze. Tracking goes to VRCFT's
 EyeTrackVR module on port 8889. If live is running while training, it switches to each better model automatically.
 
+## Keeps improving by itself
+
+- While **Live** runs it saves some camera frames from normal use (`App\data\play`, oldest deleted
+  automatically) and trains **gently in the background** (low priority, about a third of the GPU).
+  These frames have no answers; they teach the model to stay steady in your real conditions.
+- It keeps adapting your "fully open" eyelid level, slowly corrects gaze drift (max 3°), and warns
+  **HEADSET MOVED – press Quick calibrate** when the headset shifted on your face.
+- **Record → Top-up session (about 2 min)** practises only what the model is currently worst at.
+
 ## Tuning (Settings → config.json, restart the app after)
 
 `live` section:

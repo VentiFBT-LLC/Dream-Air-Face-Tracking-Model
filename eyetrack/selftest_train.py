@@ -34,13 +34,25 @@ def main():
         print("FAIL: could not record the fake session")
         return 1
 
+    # a little fake "normal use" data so the background-learning path is tested too
+    import cv2
+    import numpy as np
+    from .autocal import PlaySaver
+    ps = PlaySaver(tmp / "play")
+    for k in range(40):
+        img = (np.random.rand(200, 200) * 255).astype(np.uint8)
+        jpg = cv2.imencode(".jpg", img)[1].tobytes()
+        ps.offer({"left": jpg, "right": jpg}, {"left": {"logvar": 0.0, "open": 1.0}}, k * 1.0)
+    ps.close()
+
     import torch
     print(f"torch {torch.__version__}, CUDA available: {torch.cuda.is_available()}"
           + (f" ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else ""))
     from . import train
     t0 = time.perf_counter()
     rc = train.main(["--data", str(tmp / "sessions"), "--out", str(tmp / "models"), "--epochs", "2",
-                     "--batch-size", "64", "--fresh"])
+                     "--batch-size", "64", "--fresh",
+                     "--play", str(tmp / "play"), "--consistency-min", "20"])
     if rc != 0 or not (tmp / "models" / "model.onnx").exists():
         print("FAIL: training did not produce model.onnx")
         return 1
