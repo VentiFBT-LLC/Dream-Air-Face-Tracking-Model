@@ -61,7 +61,7 @@ class Block(nn.Module):
 class EyeNet(nn.Module):
     """One small network for both eyes (right eye arrives mirrored, channel 2 says which eye)."""
 
-    def __init__(self, width=32):
+    def __init__(self, width=32, size=112):
         super().__init__()
         w = width
         self.stem = conv_bn(2, w, 2)                       # 56
@@ -71,9 +71,11 @@ class EyeNet(nn.Module):
             Block(4 * w, 4 * w, 1), Block(4 * w, 6 * w, 2),  # 7
             Block(6 * w, 6 * w, 1))
         c = 6 * w
-        # keep coarse "where" information (pupil position) instead of only averaging it away
-        self.pool = nn.AdaptiveAvgPool2d(3)
-        self.fc = nn.Sequential(nn.Flatten(), nn.Linear(c * 9, 256), nn.SiLU(inplace=True), nn.Dropout(0.1))
+        # keep "where" information (pupil position) instead of averaging it away:
+        # squeeze channels, then flatten the 7x7 map (fixed size, exports cleanly to ONNX)
+        fm = -(-size // 16)
+        self.pool = nn.Sequential(nn.Conv2d(c, 32, 1, bias=False), nn.BatchNorm2d(32), nn.SiLU(inplace=True))
+        self.fc = nn.Sequential(nn.Flatten(), nn.Linear(32 * fm * fm, 256), nn.SiLU(inplace=True), nn.Dropout(0.1))
         self.gaze = nn.Linear(256, 4)    # yaw, pitch, log-variance yaw, log-variance pitch
         self.lids = nn.Linear(256, 3)    # openness, squint, wide (logits)
 
@@ -131,7 +133,7 @@ def to_net(x_u01, eye):
     """[N,1,H,W] 0..1 + eye ids [N] -> network input; same normalisation as dataset.normalize."""
     x = x_u01 * 255.0
     m = x.mean(dim=(2, 3), keepdim=True)
-    sd = x.std(dim=(2, 3), keepdim=True, unbiased=False).clamp_min(4.0)
+    sd = x.var(dim=(2, 3), keepdim=True, unbiased=False).sqrt().clamp_min(4.0)
     x = (x - m) / sd
     e = eye.view(-1, 1, 1, 1).expand_as(x)
     return torch.cat([x, e], 1)
@@ -318,7 +320,7 @@ def train(args):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     data = Data(args.data, args.size, args.ipd)
-    model = EyeNet(args.width).to(device)
+    model = EyeNet(args.width, args.size).to(device)
     ckpt_path = out_dir / "checkpoint.pt"
     if ckpt_path.exists() and not args.fresh:
         try:
@@ -406,7 +408,8 @@ def train(args):
 
         done = epoch >= total_epochs
         now = time.perf_counter()
-        if (improved and (now - last_export > args.export_every or done)) or (done and last_export == 0):
+        every = args.export_every if args.watch else 0.0
+        if (improved and (now - last_export > every or done)) or (done and last_export == 0):
             export(model, out_dir, args.size, metrics,
                    {"train_images": int(len(Ytr)), "val_images": int(len(Yva)), "epoch": epoch,
                     "sessions": sorted(data.sessions)}, device)
@@ -430,9 +433,6 @@ def train(args):
             else:
                 print("Stop requested.", flush=True)
                 break
-    if best is not None:
-        # final export of the last weights if they were the best seen
-        pass
     write_status(out_dir, state="done", epoch=epoch, message="Training finished.")
     print("Training finished.", flush=True)
     return 0

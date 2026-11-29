@@ -1,47 +1,64 @@
 # Dream Air Eye Tracking
 
-A personal eye-tracking app for the Pimax Dream Air. It uses SRanibro as the camera source
-and trains on **your** eyes.
+A personal eye-tracking app for the Pimax Dream Air. SRanibro supplies the eye cameras; this app
+records your eyes, trains **your own** model on your GPU, and sends tracking to VRCFaceTracking.
 
-**Stage 1 (this version):** live camera check + recording training sessions.
-**Coming next:** training your model, then live tracking into VRCFT.
+## Install / update
 
-## Install
+Double-click **`Build App.bat`**. It sets up everything in `build-tools\` (Python, and PyTorch for the
+GPU, about 3 GB the first time), builds the app, tests it, and puts it in **`App\DreamAirEyeTracking.exe`**.
+Run it again after every update. Your recordings, models and settings in `App\` are kept.
+At the end it says whether **Training tools: OK**. If it says NOT working, send `build_log.txt` to Claude.
 
-**Build it on your PC (no GitHub minutes needed):** double-click **`Build App.bat`**.
-It downloads its own build tools into `build-tools\`, builds the app, self-tests it, and puts it in
-**`App\DreamAirEyeTracking.exe`**. Run it again after an update; your recordings and settings in `App\` are kept.
+If Windows SmartScreen warns, click **More info → Run anyway**.
 
-**Or download a build:** get **DreamAirEyeTracking-windows.zip** from the newest GitHub release (built
-automatically when Actions minutes are available), extract it, and run **DreamAirEyeTracking.exe**.
+## One-time setup
 
-If Windows SmartScreen warns, click **More info → Run anyway** (the app isn't code-signed).
+1. **SRanibro**: Settings → Output → tick **Enable HTTP output** (it must keep running in the background).
+   Close PimaxEVO (it blocks the cameras). Only one SRanibro window.
+2. **VRCFaceTracking**:
+   - Module Registry → install **EyeTrackVR** (ETVR) module.
+   - Remove/disable SRanibro's VRCFT module, so two things don't send eyes.
+   - Mouth: keep using Baballonia with the Babble module as before.
 
 ## Use
 
-1. Start **SteamVR** and **SRanibro**.
-2. In SRanibro: **Settings → Output → tick "Enable HTTP output"**.
-   Leave **"Camera streaming only" OFF**, so SRanibro keeps tracking normally.
-3. Open the app. Both eyes should appear with their fps (about 120 on the Dream Air).
-4. Click **Record session** and put the headset on. A panel in VR guides you through it (about 3 minutes):
-   - **Dots**: look at each one and keep your head still. The ring shrinks onto the dot.
-   - **Moving dot**: follow it with your eyes only.
-   - **Eyelid prompts**: closed, half-closed, squint, wide, winks, looking down/up, normal blinks.
-     When your eyes are closed, **open them at the beep**.
-5. **Record 4–6 sessions, taking the headset off and back on between each.**
+The app has three tabs. The camera previews at the top must show your **eyes** (a red warning appears if not).
 
-Options in the app:
-- **Quick test**: a 1.5-minute session for checking that everything works.
-- **Show prompts on the monitor instead of in VR**: for testing without the headset.
-- **Open recordings folder / Open last sample frames**: see what was captured.
-- **Settings**: opens `config.json` (restart the app after changing it).
+**1. Record** – press **Record session**, put the headset on, follow the prompts on the black panel
+(about 3.5 minutes): dots, a moving dot, then eyelid prompts (close, close tight, half, winks, squint and
+wide while looking in different directions, slow blink / squint / widen). When your eyes are closed,
+**open them at the beep**. Record **3–5 sessions**, taking the headset off and on between them.
 
-## Where recordings go
+**2. Train** – press **Start training**. With **Keep training** ticked it keeps going and picks up new
+recordings by itself, so you can record and train at the same time. Each round shows the gaze error in
+degrees (lower is better; Quest Pro is roughly 1.5–2°) and how often open/closed is right.
 
-`App\data\sessions\<date_time>\` (inside the app folder). Each session is roughly 0.2–0.5 GB.
+**3. Live** – press **Start live tracking**, then **Quick calibrate** (15 s: five dots + close your eyes)
+each time you put the headset on. Bars show eyelids, squint, wide and gaze. Tracking goes to VRCFT's
+EyeTrackVR module on port 8889. If live is running while training, it switches to each better model automatically.
 
-## For development
+## Tuning (Settings → config.json, restart the app after)
 
-Every push to `main` builds the app on GitHub (Windows), runs a self-test against a fake
-eye stream, and publishes a new release with the zip.
-Run from source: `pip install -r requirements.txt`, then `python app.py`.
+`live` section:
+- `gaze_min_cutoff` lower = steadier when still; `gaze_beta` higher = less lag on fast moves.
+- `gaze_gain` / `max_gaze_deg`: how far the avatar's eyes move.
+- `invert_x` / `invert_y`: if the avatar looks the wrong way.
+- `lid_link`: 0 = eyelids fully independent, 1 = always together (winks still work if `wink_enabled`).
+- `blink_close_below`: when an eye counts as closed (gaze is held during blinks).
+- `squint_gain`, `wide_gain`.
+- `model.ipd_mm`: your IPD (used for per-eye gaze labels).
+
+## What's where
+
+`App\data\sessions\` recordings (about 0.3 GB each) · `App\models\` model.onnx, calibration.json, checkpoint
+· `App\app_log.txt` log.
+
+## How it works
+
+- Recording: frames are labelled with where the dot is relative to your head (SteamVR head pose),
+  plus eyelid/squint/wide values from the prompts, including slow ramps for in-between values.
+- Model: one small CNN for both eyes (right eye mirrored), predicting gaze + its own uncertainty,
+  openness, squint and wide. Heavy augmentation simulates headset slip and lighting changes.
+- Live: per-eye calibration → confidence-weighted blend of both eyes (an eye turned away from its camera
+  counts less) with vergence → gaze held during blinks → One Euro smoothing → wink-aware eyelid linking.
