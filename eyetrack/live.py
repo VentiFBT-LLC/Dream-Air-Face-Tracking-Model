@@ -248,8 +248,13 @@ class PostProcessor:
             for e in EYES:
                 self.wink_frames[e] = self.wink_frames[e] + 1 if wink else 0
             if not (wink and self.wink_frames["left"] > 6):  # ~50 ms of agreement before trusting a wink
-                m = 0.5 * (o["left"] + o["right"])
-                k = lc["lid_link"]
+                # weight each eye by how sure the model is about it: when you look to the side, one
+                # eye turns away from its camera and its eyelid reading gets worse, so it should
+                # follow the eye the camera sees well
+                c = {e: math.exp(-0.5 * max(-6.0, min(6.0, p[e]["logvar"]))) for e in EYES}
+                m = (c["left"] * o["left"] + c["right"] * o["right"]) / max(c["left"] + c["right"], 1e-6)
+                side = min(1.0, abs(0.5 * (p["left"]["yaw"] + p["right"]["yaw"])) / 25.0)
+                k = lc["lid_link"] + (1.0 - lc["lid_link"]) * lc.get("side_link_boost", 0.8) * side
                 o = {e: o[e] + k * (m - o[e]) for e in EYES}
         for e in EYES:
             if o[e] is None:
@@ -301,6 +306,9 @@ class PostProcessor:
             den = sum(conf[e] for e in EYES if e in p)
             avg[k] = num / den if den > 0 else 0.0
         link = lc.get("expression_link", 0.75)
+        if "left" in p and "right" in p:
+            side = min(1.0, abs(0.5 * (p["left"]["yaw"] + p["right"]["yaw"])) / 25.0)
+            link = link + (1.0 - link) * lc.get("side_link_boost", 0.8) * side
         for e, s in (("left", "l"), ("right", "r")):
             sq_raw = p.get(e, {}).get("squint", 0)
             wd_raw = p.get(e, {}).get("wide", 0)

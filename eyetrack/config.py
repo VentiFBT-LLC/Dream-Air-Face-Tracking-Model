@@ -73,7 +73,8 @@ DEFAULTS = {
         "pupils": True,              # measure pupil size from the image -> PupilDilation
         "blink_close_below": 0.35,   # openness below this counts as closed (gaze is held)
         "wink_enabled": True,
-        "lid_link": 0.65,            # how strongly both lids are pulled together (0 = independent)
+        "lid_link": 0.65,
+        "side_link_boost": 0.8,      # looking to the side: link eyelids/squint more (0 = off)            # how strongly both lids are pulled together (0 = independent)
         "fuse_eyes": True,           # combine both eyes into one confident gaze + vergence
         "invert_x": False,           # flip if the avatar looks left when you look right
         "invert_y": False,           # flip if the avatar looks down when you look up
