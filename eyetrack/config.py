@@ -11,11 +11,12 @@ else:                                       # running from source
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
-CONFIG_VERSION = 4
+CONFIG_VERSION = 5
 # settings whose defaults changed; an older config.json gets these reset to the new defaults
 _UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"), ("recorder", "ramp_seconds")],
              3: [("live", "lid_min_cutoff"), ("live", "lid_beta")],
-             4: [("live", "auto_drift"), ("live", "background_training")]}
+             4: [("live", "auto_drift"), ("live", "background_training")],
+             5: [("live", "save_play_frames")]}
 
 DEFAULTS = {
     "config_version": CONFIG_VERSION,
@@ -84,7 +85,7 @@ DEFAULTS = {
         "auto_drift": False,         # slowly keep average gaze where it was after calibration
         "drift_max_deg": 3.0,
         "slip_warn_px": 7.0,         # headset moved this much (camera pixels) -> ask for quick calibrate
-        "save_play_frames": True,    # keep some camera frames from normal use for background training
+        "save_play_frames": False,   # keep some camera frames from normal use for background training
         "play_dir": "data/play",
         "play_keep_frames": 60000,
         "background_training": False, # train gently in the background while live tracking runs (experimental)

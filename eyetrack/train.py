@@ -542,7 +542,8 @@ def train(args):
         msg = f"Round {epoch}/{total_epochs} ({dt:.1f}s): " + (describe(metrics) if metrics else "no validation data")
         print(msg, flush=True)
         score = score_of(metrics)
-        improved = (best is None or score < best * 0.995) and math.isfinite(score)
+        early = (not continued) and epoch < min(8, total_epochs)   # a fresh model is poor at first
+        improved = (not early) and (best is None or score < best * 0.995) and math.isfinite(score)
         if improved:
             best = score
             torch.save({"model": model.state_dict(), "size": args.size, "width": args.width}, ckpt_path)
@@ -552,8 +553,7 @@ def train(args):
         now = time.perf_counter()
         every = args.export_every if args.watch else 0.0
         no_model = not (out_dir / "model.onnx").exists()
-        early = (not continued) and epoch < min(8, total_epochs)   # a fresh model is poor at first
-        if improved and not early and (now - last_export > every or done or no_model):
+        if improved and (now - last_export > every or done or no_model):
             scores = phase_scores(model, Xva, Yva, Eva, device) if len(Yva) else {}
             weak = [p for p, v in sorted(scores.items(), key=lambda kv: -kv[1]) if v > 1.0 and p != "other"][:4]
             export(model, out_dir, args.size, metrics,
@@ -614,7 +614,8 @@ def main(argv=None):
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--play", default=str(resolve_path(cfg["live"].get("play_dir", "data/play"))),
                     help="frames saved during normal use (no labels); '' to ignore")
-    ap.add_argument("--consistency", type=float, default=0.3)
+    ap.add_argument("--consistency", type=float, default=0.0,
+                    help="learning from play frames (experimental: it destabilised training, off for now)")
     ap.add_argument("--consistency-min", type=int, default=500)
     ap.add_argument("--play-min", type=int, default=4000, help="new play images before training again")
     ap.add_argument("--play-epochs", type=int, default=6)
