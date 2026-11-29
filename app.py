@@ -26,6 +26,7 @@ from eyetrack.overlay import SteamVRDisplay
 from eyetrack.recorder import run_session
 
 PREVIEW_H = 220
+LOG_PATH = resolve_path("app_log.txt")  # next to the app, so problems can be checked remotely
 TICK_MS = 33
 
 HELP_TEXT = (
@@ -96,7 +97,8 @@ class App:
     def _build_ui(self):
         r = self.root
         r.title(f"Dream Air Eye Tracking  v{__version__}")
-        r.minsize(760, 640)
+        r.minsize(600, 500)
+        r.geometry("820x760")
         r.protocol("WM_DELETE_WINDOW", self.on_close)
         pad = {"padx": 8, "pady": 4}
 
@@ -105,10 +107,11 @@ class App:
         cams = ttk.Frame(r)
         cams.pack(fill="x", **pad)
         self.cam_labels, self.cam_status = {}, {}
+        self._blank = ImageTk.PhotoImage(Image.new("L", (PREVIEW_H, PREVIEW_H), 24))
         for col, eye in enumerate(("left", "right")):
             f = ttk.LabelFrame(cams, text=f"{eye.capitalize()} eye")
             f.grid(row=0, column=col, padx=6, sticky="n")
-            lbl = tk.Label(f, width=PREVIEW_H, height=PREVIEW_H, bg="#202020")
+            lbl = tk.Label(f, image=self._blank, bg="#202020")  # pixel-sized placeholder
             lbl.pack(padx=4, pady=4)
             st = tk.Label(f, text="waiting...", fg="#b0b0b0")
             st.pack(pady=(0, 4))
@@ -165,6 +168,11 @@ class App:
             except queue.Empty:
                 break
         if chunks:
+            try:
+                with open(LOG_PATH, "a", encoding="utf-8") as f:
+                    f.write("".join(chunks))
+            except OSError:
+                pass
             self.log_box.configure(state="normal")
             self.log_box.insert("end", "".join(chunks))
             self.log_box.see("end")
@@ -175,7 +183,8 @@ class App:
             seq, _, jpeg = reader.get_latest()
             st = self.cam_status[eye]
             if jpeg is None:
-                st.configure(text="No stream. Turn on 'Enable HTTP output' in SRanibro.", fg="#ff8080")
+                err = reader.last_error or "waiting for frames"
+                st.configure(text=f"No stream ({err[:60]})", fg="#ff8080")
                 continue
             fps = reader.fps()
             st.configure(text=f"{fps:5.0f} fps", fg="#80ff80" if fps >= 30 else "#ffd060")
@@ -189,7 +198,7 @@ class App:
             pil.thumbnail((PREVIEW_H, PREVIEW_H))
             tk_img = ImageTk.PhotoImage(pil)
             lbl = self.cam_labels[eye]
-            lbl.configure(image=tk_img, width=PREVIEW_H, height=PREVIEW_H)
+            lbl.configure(image=tk_img)
             lbl.image = tk_img
             self.preview_updates += 1
 
