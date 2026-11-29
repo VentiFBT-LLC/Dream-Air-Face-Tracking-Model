@@ -1,0 +1,66 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Test recorder against the fake eye stream
+        shell: pwsh
+        run: |
+          $srv = Start-Process python -ArgumentList '-m','eyetrack.fake_stream','--port','5556' -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 4
+          python -m eyetrack.recorder --quick --headless --max-seconds 12
+          $code = $LASTEXITCODE
+          Stop-Process -Id $srv.Id -Force
+          exit $code
+
+      - name: Build DreamAirEyeTracking.exe
+        run: pyinstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --hidden-import PIL._tkinter_finder app.py
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          Copy-Item README.md dist/DreamAirEyeTracking/README.md
+          Compress-Archive -Path dist/DreamAirEyeTracking -DestinationPath DreamAirEyeTracking-windows.zip
+
+      - name: Self-test the built app
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process dist/DreamAirEyeTracking/DreamAirEyeTracking.exe -ArgumentList '--selftest' -Wait -PassThru
+          if (Test-Path dist/DreamAirEyeTracking/selftest_result.txt) { Get-Content dist/DreamAirEyeTracking/selftest_result.txt } else { Write-Host "No self-test result file written" }
+          exit $p.ExitCode
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DreamAirEyeTracking-windows
+          path: DreamAirEyeTracking-windows.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Dream Air Eye Tracking (build ${{ github.run_number }})
+          body: Download DreamAirEyeTracking-windows.zip below, extract it, and run DreamAirEyeTracking.exe.
+          files: DreamAirEyeTracking-windows.zip
+          make_latest: true
