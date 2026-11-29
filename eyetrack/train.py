@@ -239,7 +239,20 @@ class Data:
         val_names = []
         if self.val_session and len(names) >= 2:
             done = [n for n in names if self.sessions[n].meta.get("ended")] or names
-            val_names = [done[-1]] if len(done) >= 2 or done[-1] != names[-1] else [names[-2]]
+            cand = done[-1] if len(done) >= 2 or done[-1] != names[-1] else names[-2]
+            # only hold a whole session out if every kind of label it has also exists elsewhere
+            # (otherwise e.g. the first session with eyebrow prompts would never be trained on)
+            others = [arrs[n][1] for n in names if n != cand]
+            ok = bool(others)
+            if ok:
+                rest = np.concatenate(others)
+                for col in (2, 3, 4, 8, 9):
+                    has_c = np.sum(arrs[cand][1][:, col] > 0.5) > 50
+                    has_r = np.sum(rest[:, col] > 0.5) > 200
+                    if has_c and not has_r:
+                        ok = False
+            if ok:
+                val_names = [cand]
         tr, va = [], []
         for n in names:
             im, lb, gr = arrs[n]
