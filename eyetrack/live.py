@@ -323,6 +323,15 @@ class PostProcessor:
             if o[e] < 0.7:
                 wd = 0.0
             out[f"open_{s}"] = float(np.clip(self.fl[f"open_{s}"](o[e], t), 0, 1))
+            if e == "right":
+                # blinks are almost always both eyes: if one eye snapped shut and the other is also
+                # dropping, close both (stops one eye "blinking more" than the other)
+                fl_l, fl_r = self.fl["open_l"], self.fl["open_r"]
+                for a_, b_, sa, sb in ((fl_l, fl_r, "l", "r"), (fl_r, fl_l, "r", "l")):
+                    if a_.in_blink and not b_.in_blink and b_.hist:
+                        drop = max(v for _, v in b_.hist) - b_.hist[-1][1]
+                        if drop >= 0.12 or b_.hist[-1][1] < 0.7:
+                            out[f"open_{sb}"] = 0.0
             out[f"squint_{s}"] = float(np.clip(self.fl[f"squint_{s}"](sq, t), 0, 1))
             out[f"wide_{s}"] = float(np.clip(self.fl[f"wide_{s}"](wd, t), 0, 1))
             blink = lc.get("brow_link", 0.6)

@@ -302,7 +302,12 @@ class Data:
         arrs = {n: self.sessions[n].arrays() for n in names}
         val_names = []
         if self.val_session and len(names) >= 2:
-            done = [n for n in names if self.sessions[n].meta.get("ended")] or names
+            # only full sessions can be the test recording: short top-up sessions target the model's
+            # weak spots, so they must always be trained on
+            def full(n):
+                m = self.sessions[n].meta
+                return m.get("ended") and m.get("note") != "top-up" and len(self.sessions[n].images) > 15000
+            done = [n for n in names if full(n)] or [n for n in names if self.sessions[n].meta.get("ended")] or names
             cand = done[-1] if len(done) >= 2 or done[-1] != names[-1] else names[-2]
             # only hold a whole session out if every kind of label it has also exists elsewhere
             # (otherwise e.g. the first session with eyebrow prompts would never be trained on)
