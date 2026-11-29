@@ -25,7 +25,11 @@ from .protocol import build_protocol, total_seconds
 
 CSV_FIELDS = ["frame_id", "eye", "byte_offset", "byte_len", "stream_seq", "t_session", "step_index",
               "kind", "phase", "settle", "target_yaw_deg", "target_pitch_deg", "target_x_m", "target_y_m",
-              "openness_l", "openness_r", "squint", "wide"]
+              "panel_yaw_deg", "panel_pitch_deg", "openness_l", "openness_r", "squint", "wide",
+              "head_yaw_deg", "head_pitch_deg", "head_roll_deg", "head_x_m", "head_y_m", "head_z_m"]
+# target_yaw/pitch: direction of the dot relative to the HEAD at that frame (what the model learns)
+# panel_yaw/pitch:  where the dot is on the panel (the prompt as designed)
+# head_*:           head pose relative to where it was when the session started
 
 
 class SessionWriter:
@@ -157,7 +161,7 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                 scale = 1.0 + 2.0 * (1.0 - t / step.settle) if (step.shrink_dot and settle and step.settle > 0) else 1.0
                 state = (step.text, None if target is None else (round(target[0], 2), round(target[1], 2)),
                          round(scale, 2))
-                if state != shown_state and (shown_state is None or now - last_push >= 1 / 45):
+                if state != shown_state and (shown_state is None or now - last_push >= 1 / 20):
                     display.show(renderer.render(step.text, target, scale))
                     shown_state, last_push, shown_target = state, now, target
                 if not display.poll():
@@ -173,16 +177,23 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                             continue
                         last_saved[eye] = t_arr
                         has_t = shown_target is not None
-                        yaw, pitch = shown_target if has_t else (None, None)
-                        x_m, y_m = geo.plane_xy(yaw, pitch) if has_t else (None, None)
-                        writer.put(eye, jpeg, {
+                        p_yaw, p_pitch = shown_target if has_t else (None, None)
+                        x_m, y_m = geo.plane_xy(p_yaw, p_pitch) if has_t else (None, None)
+                        h_yaw, h_pitch = p_yaw, p_pitch
+                        if has_t and hasattr(display, "head_angles"):
+                            h_yaw, h_pitch = display.head_angles(shown_target)
+                        row = {
                             "stream_seq": seq, "t_session": round(t_arr - t_session, 5), "step_index": idx,
                             "kind": step.kind, "phase": step.phase, "settle": int(settle),
-                            "target_yaw_deg": _fmt(yaw), "target_pitch_deg": _fmt(pitch),
+                            "target_yaw_deg": _fmt(h_yaw), "target_pitch_deg": _fmt(h_pitch),
                             "target_x_m": _fmt(x_m), "target_y_m": _fmt(y_m),
+                            "panel_yaw_deg": _fmt(p_yaw), "panel_pitch_deg": _fmt(p_pitch),
                             "openness_l": _fmt(step.openness_l), "openness_r": _fmt(step.openness_r),
                             "squint": _fmt(step.squint), "wide": _fmt(step.wide),
-                        })
+                        }
+                        if hasattr(display, "head_pose_fields"):
+                            row.update(display.head_pose_fields())
+                        writer.put(eye, jpeg, row)
                 time.sleep(0.001)
             if step.beep_end:
                 beep(990, 180)

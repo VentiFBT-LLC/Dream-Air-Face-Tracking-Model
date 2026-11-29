@@ -1,15 +1,16 @@
-"""What the recorder shows you: a head-locked SteamVR overlay (or a desktop preview).
+"""What the recorder shows you: a SteamVR prompt panel on a black backdrop (or a desktop preview).
 
-The overlay is a flat plane `distance_m` in front of the headset, locked to your
-head. A dot at (yaw, pitch) is drawn where that direction hits the plane, so the
-recorded label is exactly the direction you were asked to look.
+The panel is a flat plane `distance_m` in front of you, placed when the session
+starts and then fixed in the room. A dot at (yaw, pitch) is drawn where that
+direction hits the plane; the recorder converts it to the direction relative to
+your head at each frame, so small head movements don't spoil the labels.
 """
-import ctypes
 import math
 import os
 import sys
 import tempfile
 import threading
+import time
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -130,67 +131,147 @@ class DesktopDisplay:
         self.cv2.destroyAllWindows()
 
 
-BACKDROP_WIDTH_M = 6.0      # big enough to fill the whole headset view
-BACKDROP_DISTANCE_M = 1.05  # just behind the prompt panel
+BACKDROP_WIDTH_M = 14.0     # huge, so black fills the whole view
+BACKDROP_DISTANCE_M = 2.5   # head-locked, drawn underneath the prompt panel
+
+
+def _mat34_to_np(m):
+    """openvr HmdMatrix34_t -> (3x3 rotation, 3-vector position)."""
+    rows = m.m if hasattr(m, "m") else m
+    a = np.array([[rows[i][j] for j in range(4)] for i in range(3)], dtype=float)
+    return a[:, :3], a[:, 3]
+
+
+def _np_to_mat34(openvr, rot, pos):
+    m = openvr.HmdMatrix34_t()
+    for i in range(3):
+        for j in range(3):
+            m.m[i][j] = float(rot[i, j])
+        m.m[i][3] = float(pos[i])
+    return m
 
 
 class SteamVRDisplay:
-    """Head-locked SteamVR overlay on a solid black backdrop. SteamVR must already be running."""
+    """Prompt panel fixed in the room (placed in front of you at the start), on a solid
+    black head-locked backdrop. SteamVR must already be running.
+
+    Because the panel stays still while your head may move a little, every frame's
+    label is converted into the direction of the dot relative to your head (see
+    head_angles), and the head pose is recorded too.
+    """
 
     def __init__(self, geo, key="claude.eyetrack.recorder"):
         import openvr
         self.openvr = openvr
+        self.geo = geo
         openvr.init(openvr.VRApplication_Overlay)
         self.system = openvr.VRSystem()
         self.ovr = openvr.IVROverlay()
-        self.handle = self.ovr.createOverlay(key, "Eye Tracking Recorder")
-        self.ovr.setOverlayWidthInMeters(self.handle, geo.width_m)
-        m = openvr.HmdMatrix34_t()
-        for i in range(3):
-            for j in range(4):
-                m.m[i][j] = 1.0 if i == j else 0.0
-        m.m[1][3] = geo.center_y_m   # shift up so straight-ahead lines up with yaw=0, pitch=0
-        m.m[2][3] = -geo.d           # in front of the headset
-        self.ovr.setOverlayTransformTrackedDeviceRelative(self.handle, openvr.k_unTrackedDeviceIndex_Hmd, m)
-        self.ovr.showOverlay(self.handle)
-        self._use_raw = True
-        self._tmp = os.path.join(tempfile.gettempdir(), "claude_eyetrack_overlay.png")
-        # solid black backdrop filling the view, so the prompts are all you see
+        self.universe = openvr.TrackingUniverseStanding
+        self._tmp = os.path.join(tempfile.gettempdir(), "claude_eyetrack_overlay")
+        self._flip = 0
+        self.head_rot, self.head_pos = np.eye(3), np.zeros(3)
+        self.pose_valid = False
+
+        # ---- black backdrop (head-locked, always behind everything we draw)
         self.backdrop = self.ovr.createOverlay(key + ".backdrop", "Eye Tracking Recorder Backdrop")
         self.ovr.setOverlayWidthInMeters(self.backdrop, BACKDROP_WIDTH_M)
-        b = openvr.HmdMatrix34_t()
-        for i in range(3):
-            for j in range(4):
-                b.m[i][j] = 1.0 if i == j else 0.0
-        b.m[2][3] = -BACKDROP_DISTANCE_M
-        self.ovr.setOverlayTransformTrackedDeviceRelative(self.backdrop, openvr.k_unTrackedDeviceIndex_Hmd, b)
+        self.ovr.setOverlayTransformTrackedDeviceRelative(
+            self.backdrop, openvr.k_unTrackedDeviceIndex_Hmd,
+            _np_to_mat34(openvr, np.eye(3), np.array([0.0, 0.0, -BACKDROP_DISTANCE_M])))
+        self._upload(self.backdrop, Image.new("RGBA", (16, 16), (0, 0, 0, 255)), name="bg")
+
+        # ---- prompt panel, fixed in the room in front of where you're looking now
+        self.handle = self.ovr.createOverlay(key, "Eye Tracking Recorder")
+        self.ovr.setOverlayWidthInMeters(self.handle, geo.width_m)
+        for _ in range(50):                      # wait (up to ~1 s) for a valid headset pose
+            if self.update_pose():
+                break
+            time.sleep(0.02)
+        fwd = -self.head_rot[:, 2]
+        heading = math.atan2(-fwd[0], -fwd[2])   # yaw only, so the panel stays upright
+        c, s_ = math.cos(heading), math.sin(heading)
+        self.panel_rot = np.array([[c, 0.0, s_], [0.0, 1.0, 0.0], [-s_, 0.0, c]])
+        self.panel_origin = self.head_pos.copy()  # "straight ahead" point is measured from here
+        centre = self.panel_origin + self.panel_rot @ np.array([0.0, geo.center_y_m, -geo.d])
+        self.ovr.setOverlayTransformAbsolute(self.handle, self.universe,
+                                             _np_to_mat34(openvr, self.panel_rot, centre))
         try:
             self.ovr.setOverlaySortOrder(self.backdrop, 0)
-            self.ovr.setOverlaySortOrder(self.handle, 1)
+            self.ovr.setOverlaySortOrder(self.handle, 10)
         except Exception:
             pass
-        self._upload(self.backdrop, Image.new("RGBA", (16, 16), (0, 0, 0, 255)))
         self.ovr.showOverlay(self.backdrop)
+        self.ovr.showOverlay(self.handle)
 
+    # ------------------------------------------------------------------ pose
+    def _get_poses(self):
+        o = self.openvr
+        n = o.k_unMaxTrackedDeviceCount
+        for call in (lambda: self.system.getDeviceToAbsoluteTrackingPose(self.universe, 0, n),
+                     lambda: self.system.getDeviceToAbsoluteTrackingPose(self.universe, 0),
+                     lambda: self.system.getDeviceToAbsoluteTrackingPose(self.universe, 0, (o.TrackedDevicePose_t * n)())):
+            try:
+                poses = call()
+                if poses is not None:
+                    return poses
+            except TypeError:
+                continue
+        return None
+
+    def update_pose(self):
+        try:
+            poses = self._get_poses()
+            pose = poses[self.openvr.k_unTrackedDeviceIndex_Hmd]
+            if not pose.bPoseIsValid:
+                return False
+            self.head_rot, self.head_pos = _mat34_to_np(pose.mDeviceToAbsoluteTracking)
+            self.pose_valid = True
+            return True
+        except Exception:
+            return False
+
+    def head_angles(self, target):
+        """(yaw, pitch) of a panel target, as seen from where the head is NOW (degrees)."""
+        if target is None or not hasattr(self, "panel_rot"):
+            return target
+        x, y = self.geo.plane_xy(*target)
+        world = self.panel_origin + self.panel_rot @ np.array([x, y, -self.geo.d])
+        v = self.head_rot.T @ (world - self.head_pos)
+        yaw = math.degrees(math.atan2(v[0], -v[2]))
+        pitch = math.degrees(math.atan2(v[1], math.hypot(v[0], v[2])))
+        return yaw, pitch
+
+    def head_pose_fields(self):
+        """Head position (m, relative to the session start) and yaw/pitch/roll (deg) for the labels."""
+        if not self.pose_valid:
+            return {}
+        r = self.panel_rot.T @ self.head_rot          # head orientation relative to the panel
+        yaw = math.degrees(math.atan2(-r[0, 2], r[2, 2]))       # forward = -z column
+        pitch = math.degrees(math.asin(max(-1.0, min(1.0, -r[1, 2]))))
+        roll = math.degrees(math.atan2(r[1, 0], r[1, 1]))
+        d = self.panel_rot.T @ (self.head_pos - self.panel_origin)
+        return {"head_yaw_deg": round(yaw, 3), "head_pitch_deg": round(pitch, 3),
+                "head_roll_deg": round(roll, 3), "head_x_m": round(d[0], 4),
+                "head_y_m": round(d[1], 4), "head_z_m": round(d[2], 4)}
+
+    # ------------------------------------------------------------------ drawing
     def show(self, img):
         self._upload(self.handle, img)
 
-    def _upload(self, handle, img):
-        if self._use_raw:
-            try:
-                data = img.tobytes()  # RGBA
-                buf = (ctypes.c_char * len(data)).from_buffer_copy(data)
-                self.ovr.setOverlayRaw(handle, ctypes.cast(buf, ctypes.c_void_p), img.width, img.height, 4)
-                return
-            except Exception as exc:  # fall back to file upload if the binding differs
-                print(f"[overlay] raw upload failed ({exc}); using file upload instead")
-                self._use_raw = False
-        path = self._tmp if handle == getattr(self, "handle", None) else self._tmp + ".bg.png"
-        img.save(path)
+    def _upload(self, handle, img, name=None):
+        # Upload via a PNG file. Alternate between two file names so SteamVR always
+        # reloads the new image instead of reusing a cached one.
+        if name is None:
+            self._flip ^= 1
+            name = f"panel{self._flip}"
+        path = f"{self._tmp}_{name}.png"
+        img.save(path, compress_level=1)
         self.ovr.setOverlayFromFile(handle, path)
 
     def poll(self):
-        """False when SteamVR asks us to quit."""
+        """Refreshes the head pose; False when SteamVR asks us to quit."""
+        self.update_pose()
         try:
             ev = self.openvr.VREvent_t()
             while self.system.pollNextEvent(ev):
@@ -202,7 +283,7 @@ class SteamVRDisplay:
 
     def close(self):
         try:
-            for h in (getattr(self, "backdrop", None), self.handle):
+            for h in (getattr(self, "handle", None), getattr(self, "backdrop", None)):
                 if h is not None:
                     try:
                         self.ovr.destroyOverlay(h)
