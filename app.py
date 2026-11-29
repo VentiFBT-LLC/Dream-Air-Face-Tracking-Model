@@ -31,7 +31,7 @@ from eyetrack.mjpeg import LatestFrameReader, decode_gray
 from eyetrack.overlay import Renderer, SteamVRDisplay
 from eyetrack.recorder import make_geometry, run_session
 
-PREVIEW_H = 200
+PREVIEW_H = 220
 LOG_PATH = resolve_path("app_log.txt")  # next to the app, so problems can be checked remotely
 TICK_MS = 33
 
@@ -322,6 +322,8 @@ class App:
             img = decode_gray(jpeg)
             if img is None:
                 continue
+            if self.live is not None and self.live.predictor.ready:
+                img = self._overlay(eye, img)
             pil = Image.fromarray(img)
             pil.thumbnail((PREVIEW_H, PREVIEW_H))
             tk_img = ImageTk.PhotoImage(pil)
@@ -329,6 +331,36 @@ class App:
             lbl.configure(image=tk_img)
             lbl.image = tk_img
             self.preview_updates += 1
+
+    def _overlay(self, eye, gray):
+        """Live view: pupil circle + what the model reads, drawn over the camera image."""
+        import cv2
+        from eyetrack.pupil import measure_pupil
+        img = cv2.cvtColor(cv2.resize(gray, (PREVIEW_H, PREVIEW_H)), cv2.COLOR_GRAY2RGB)
+        k = PREVIEW_H / gray.shape[1]
+        state, raw, _ = self.live.snapshot()
+        s = "l" if eye == "left" else "r"
+        if state.get(f"open_{s}", 1) > 0.5:
+            m = measure_pupil(gray)
+            if m:
+                (cx, cy), d = m[1], m[0]
+                cv2.circle(img, (int(cx * k), int(cy * k)), max(2, int(d * k / 2)), (255, 60, 60), 2)
+                cv2.drawMarker(img, (int(cx * k), int(cy * k)), (255, 255, 0), cv2.MARKER_CROSS, 10, 1)
+        h = img.shape[0]
+        # bars along the bottom: open (green), squint (orange), wide (cyan), brows (magenta)
+        items = [("open", state.get(f"open_{s}", 0), (80, 220, 80)),
+                 ("squint", state.get(f"squint_{s}", 0), (255, 160, 40)),
+                 ("wide", state.get(f"wide_{s}", 0), (40, 220, 255)),
+                 ("brow+", state.get(f"brow_up_{s}", 0), (230, 80, 230)),
+                 ("brow-", state.get(f"brow_down_{s}", 0), (160, 80, 255))]
+        for i, (name, v, col) in enumerate(items):
+            y = h - 12 - 16 * (len(items) - 1 - i)
+            cv2.rectangle(img, (52, y - 9), (52 + int(110 * max(0, min(1, v))), y), col, -1)
+            cv2.putText(img, name, (4, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+        r = raw.get(eye, {})
+        cv2.putText(img, f"gaze {r.get('yaw', 0):+.0f} {r.get('pitch', 0):+.0f}", (4, 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+        return img
 
     def _update_prompt_window(self):
         if self.prompt_close:
