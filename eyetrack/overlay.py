@@ -62,7 +62,7 @@ class Renderer:
 
     def render(self, text, target, dot_scale=1.0):
         g = self.geo
-        img = Image.new("RGBA", (g.tex_w, g.tex_h), (8, 8, 12, 175))
+        img = Image.new("RGBA", (g.tex_w, g.tex_h), (0, 0, 0, 255))  # solid black
         draw = ImageDraw.Draw(img)
         if text:
             self._draw_text(draw, text)
@@ -119,7 +119,7 @@ class DesktopDisplay:
         self.cv2 = cv2
 
     def show(self, img):
-        bg = Image.new("RGBA", img.size, (90, 90, 90, 255))
+        bg = Image.new("RGBA", img.size, (0, 0, 0, 255))
         frame = np.array(Image.alpha_composite(bg, img).convert("RGB"))[:, :, ::-1]
         self.cv2.imshow("Recorder preview (Q to stop)", frame)
 
@@ -130,8 +130,12 @@ class DesktopDisplay:
         self.cv2.destroyAllWindows()
 
 
+BACKDROP_WIDTH_M = 6.0      # big enough to fill the whole headset view
+BACKDROP_DISTANCE_M = 1.05  # just behind the prompt panel
+
+
 class SteamVRDisplay:
-    """Head-locked SteamVR overlay. SteamVR must already be running."""
+    """Head-locked SteamVR overlay on a solid black backdrop. SteamVR must already be running."""
 
     def __init__(self, geo, key="claude.eyetrack.recorder"):
         import openvr
@@ -151,19 +155,39 @@ class SteamVRDisplay:
         self.ovr.showOverlay(self.handle)
         self._use_raw = True
         self._tmp = os.path.join(tempfile.gettempdir(), "claude_eyetrack_overlay.png")
+        # solid black backdrop filling the view, so the prompts are all you see
+        self.backdrop = self.ovr.createOverlay(key + ".backdrop", "Eye Tracking Recorder Backdrop")
+        self.ovr.setOverlayWidthInMeters(self.backdrop, BACKDROP_WIDTH_M)
+        b = openvr.HmdMatrix34_t()
+        for i in range(3):
+            for j in range(4):
+                b.m[i][j] = 1.0 if i == j else 0.0
+        b.m[2][3] = -BACKDROP_DISTANCE_M
+        self.ovr.setOverlayTransformTrackedDeviceRelative(self.backdrop, openvr.k_unTrackedDeviceIndex_Hmd, b)
+        try:
+            self.ovr.setOverlaySortOrder(self.backdrop, 0)
+            self.ovr.setOverlaySortOrder(self.handle, 1)
+        except Exception:
+            pass
+        self._upload(self.backdrop, Image.new("RGBA", (16, 16), (0, 0, 0, 255)))
+        self.ovr.showOverlay(self.backdrop)
 
     def show(self, img):
+        self._upload(self.handle, img)
+
+    def _upload(self, handle, img):
         if self._use_raw:
             try:
                 data = img.tobytes()  # RGBA
                 buf = (ctypes.c_char * len(data)).from_buffer_copy(data)
-                self.ovr.setOverlayRaw(self.handle, ctypes.cast(buf, ctypes.c_void_p), img.width, img.height, 4)
+                self.ovr.setOverlayRaw(handle, ctypes.cast(buf, ctypes.c_void_p), img.width, img.height, 4)
                 return
             except Exception as exc:  # fall back to file upload if the binding differs
                 print(f"[overlay] raw upload failed ({exc}); using file upload instead")
                 self._use_raw = False
-        img.save(self._tmp)
-        self.ovr.setOverlayFromFile(self.handle, self._tmp)
+        path = self._tmp if handle == getattr(self, "handle", None) else self._tmp + ".bg.png"
+        img.save(path)
+        self.ovr.setOverlayFromFile(handle, path)
 
     def poll(self):
         """False when SteamVR asks us to quit."""
@@ -178,7 +202,12 @@ class SteamVRDisplay:
 
     def close(self):
         try:
-            self.ovr.destroyOverlay(self.handle)
+            for h in (getattr(self, "backdrop", None), self.handle):
+                if h is not None:
+                    try:
+                        self.ovr.destroyOverlay(h)
+                    except Exception:
+                        pass
         finally:
             self.openvr.shutdown()
 

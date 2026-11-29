@@ -220,7 +220,7 @@ class App:
             self.prompt_win.protocol("WM_DELETE_WINDOW", self.stop_event.set)
             self.prompt_label = tk.Label(self.prompt_win, bg="#5a5a5a")
             self.prompt_label.pack()
-        bg = Image.new("RGBA", img.size, (90, 90, 90, 255))
+        bg = Image.new("RGBA", img.size, (0, 0, 0, 255))
         shown = Image.alpha_composite(bg, img).convert("RGB")
         shown.thumbnail((700, 700))
         tk_img = ImageTk.PhotoImage(shown)
