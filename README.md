@@ -1,78 +1,114 @@
 # Dream Air Eye Tracking
 
-A personal eye-tracking app for the Pimax Dream Air. SRanibro supplies the eye cameras; this app
-records your eyes, trains **your own** model on your GPU, and sends tracking to VRCFaceTracking.
+Eye tracking for the **Pimax Dream Air** that learns **your** eyes. SRanibro supplies the eye cameras;
+this app records your eyes, trains your own model on your graphics card, and sends gaze, blinks,
+squint, wide and pupils to VRChat through VRCFaceTracking (VRCFT).
 
-## Install / update
+Everyone trains their own model. A model trained on someone else's eyes won't work well for you.
 
-Double-click **`Build App.bat`**. It sets up everything in `build-tools\` (Python, and PyTorch for the
-GPU, about 3 GB the first time), builds the app, tests it, and puts it in **`App\DreamAirEyeTracking.exe`**.
-Run it again after every update. Your recordings, models and settings in `App\` are kept.
-At the end it says whether **Training tools: OK**. If it says NOT working, send `build_log.txt` to Claude.
+## What you need
+
+- Windows 10 or 11 and an **NVIDIA graphics card** (RTX 30 series or newer recommended). Training runs on the GPU.
+- **Pimax Dream Air** with **SRanibro** for the eye cameras, and **SteamVR**.
+- **VRCFaceTracking** installed through Steam.
+- About **10 GB** of free disk space and an internet connection for the first build.
+
+## 1. Build the app
+
+1. Unzip this folder somewhere with plenty of space (not inside OneDrive).
+2. **Close VRCFaceTracking**, then double-click **`Build App.bat`**.
+   The first time, it downloads everything it needs into `build-tools\` (Python, PyTorch, .NET; about 3–4 GB),
+   so it takes a while. It builds the app, tests it and installs the VRCFT module.
+3. At the end it should say:
+   - **Training tools: OK**
+   - **VRCFT module: installed**
+
+   Your app is **`App\DreamAirEyeTracking.exe`**.
 
 If Windows SmartScreen warns, click **More info → Run anyway**.
+If anything says it failed, look in `build_log.txt` in the same folder (send it to whoever gave you the app).
 
-## One-time setup
+Run `Build App.bat` again after every update. Your recordings, models and settings in `App\` are kept.
 
-1. **SRanibro**: Settings → Output → tick **Enable HTTP output** (it must keep running in the background).
-   Close PimaxEVO (it blocks the cameras). Only one SRanibro window.
-2. **VRCFaceTracking**:
-   - The build installs our own **Dream Air Eye Tracking** module (gaze, eyelids, wide, squint, pupils,
-     eyebrows). Close VRCFaceTracking before building, restart it after. If it doesn't appear, use
-     Module Registry → Install Module from .zip → `App\DreamAirVRCFTModule.zip`.
-   - Once it works, uninstall the EyeTrackVR (ETVR) module so they don't compete for the eyes.
-   - The module also takes **Baballonia's mouth** (OSC port 8888), so disable/uninstall the Babble
-     module; keep Baballonia itself running with its normal OSC output.
-   - Remove/disable SRanibro's VRCFT module, so two things don't send eyes.
-   - Mouth: keep using Baballonia with the Babble module as before.
+## 2. One-time setup
 
-## Use
+**SRanibro**
+- Settings → Output → tick **Enable HTTP output**. Keep SRanibro running in the background.
+- Close PimaxEVO (it blocks the cameras) and only run one SRanibro window.
+- Turn off SRanibro's own VRCFT output/module, so two things aren't sending eyes.
 
-The app has three tabs. The camera previews at the top must show your **eyes** (a red warning appears if not).
+**VRCFaceTracking**
+- Start VRCFaceTracking again after the build. You should see the **Dream Air Eye Tracking** module.
+  If not: Module Registry → **Install Module from .zip** → choose `App\DreamAirVRCFTModule.zip`.
+- **Uninstall the EyeTrackVR (ETVR) module and the Babble module.** The Dream Air module handles the eyes and,
+  if you use a Babble mouth tracker, the mouth too, so other modules would fight over the same data.
+- **Mouth tracking (optional):** keep **Baballonia** running with its normal OSC output (port 8888).
+  The Dream Air module picks the mouth up from there. You don't need the Babble module for it.
 
-**1. Record** – press **Record session**, put the headset on, follow the prompts on the black panel
-(about 3.5 minutes): dots, a moving dot, then eyelid prompts (close, close tight, half, winks, squint and
-wide while looking in different directions, slow blink / squint / widen). When your eyes are closed,
-**open them at the beep**. Record **3–5 sessions**, taking the headset off and on between them.
+## 3. Use the app
 
-**2. Train** – press **Start training**. With **Keep training** ticked it keeps going and picks up new
-recordings by itself, so you can record and train at the same time. Each round shows the gaze error in
-degrees (lower is better; Quest Pro is roughly 1.5–2°) and how often open/closed is right.
+Open `App\DreamAirEyeTracking.exe`. The camera previews at the top must show your **eyes**
+(a red warning appears if they don't). The app has three tabs.
 
-**3. Live** – press **Start live tracking**, then **Quick calibrate** (15 s: five dots + close your eyes)
-each time you put the headset on. Bars show eyelids, squint, wide and gaze. Tracking goes to VRCFT's
-EyeTrackVR module on port 8889. If live is running while training, it switches to each better model automatically.
+### Record
+Press **Record session**, put the headset on and follow the voice and on-screen prompts (about 3.5 minutes):
+look at dots, follow a moving dot, then close, half-close, squint and widen your eyes while looking around.
+When your eyes are closed, **open them at the beep**.
 
-## Keeps improving by itself
+Record **3–5 sessions** to start, taking the headset off and on between them so the model learns
+small changes in how the headset sits.
 
-- While **Live** runs it saves some camera frames from normal use (`App\data\play`, oldest deleted
-  automatically) and trains **gently in the background** (low priority, about a third of the GPU).
-  These frames have no answers; they teach the model to stay steady in your real conditions.
-- It keeps adapting your "fully open" eyelid level, slowly corrects gaze drift (max 3°), and warns
-  **HEADSET MOVED – press Quick calibrate** when the headset shifted on your face.
-- **Record → Top-up session (about 2 min)** practises only what the model is currently worst at.
+### Train
+Press **Start training**. Each round shows:
+- **Gaze error in degrees**: lower is better. Quest Pro is roughly 1.5–2°, and a good model here gets around 2–2.5°.
+- **Blink accuracy**: how often open/closed is right.
 
-## Tuning (Settings → config.json, restart the app after)
+With **Keep training** ticked, it keeps improving and picks up new recordings automatically.
+It only ever saves a model that's better than the last one.
 
-`live` section:
-- `gaze_min_cutoff` lower = steadier when still; `gaze_beta` higher = less lag on fast moves.
+### Live
+Press **Start live tracking**, then **Quick calibrate (15 s)** (five dots, then close your eyes)
+**every time you put the headset on**. The bars show eyelids, squint, wide and gaze, and tracking goes to
+VRCFT's Dream Air module.
+
+The **Adjust** sliders fine-tune it live and save automatically. For example, if your avatar seems to look
+slightly up or down, move the gaze offset.
+
+If you use mouth tracking, press **Mouth: learn neutral face (3 s)** with a relaxed face and your mouth closed.
+This stops the avatar's mouth from sitting slightly open.
+
+## Making it better over time
+
+- **Record → Top-up session (about 2 min)** records extra practice on whatever the model is currently worst at,
+  for example squinting while looking sideways. Record one, then let it train.
+- More sessions (from different days and headset positions) generally means steadier tracking.
+
+## Fine-tuning (Settings → config.json, restart the app after)
+
+Under `live`:
+- `gaze_min_cutoff`: lower = steadier when still. `gaze_beta`: higher = less lag on fast eye movements.
 - `gaze_gain` / `max_gaze_deg`: how far the avatar's eyes move.
 - `invert_x` / `invert_y`: if the avatar looks the wrong way.
 - `lid_link`: 0 = eyelids fully independent, 1 = always together (winks still work if `wink_enabled`).
-- `blink_close_below`: when an eye counts as closed (gaze is held during blinks).
-- `squint_gain`, `wide_gain`.
-- `model.ipd_mm`: your IPD (used for per-eye gaze labels).
+- `blink_close_below`: when an eye counts as closed.
+- `squint_gain`, `wide_gain`: strength of squint and wide.
 
-## What's where
+Under `model`: `ipd_mm` is your IPD in millimetres.
 
-`App\data\sessions\` recordings (about 0.3 GB each) · `App\models\` model.onnx, calibration.json, checkpoint
-· `App\app_log.txt` log.
+## Where things are
+
+- `App\data\sessions\`: your recordings (about 0.3 GB each)
+- `App\models\`: your trained model and calibration
+- `App\app_log.txt`: the app's log
+
+Your recordings and model are your own eye data. Don't share the `App\data` or `App\models` folders.
 
 ## How it works
 
-- Recording: frames are labelled with where the dot is relative to your head (SteamVR head pose),
-  plus eyelid/squint/wide values from the prompts, including slow ramps for in-between values.
-- Model: one small CNN for both eyes (right eye mirrored), predicting gaze + its own uncertainty,
-  openness, squint and wide. Heavy augmentation simulates headset slip and lighting changes.
-- Live: per-eye calibration → confidence-weighted blend of both eyes (an eye turned away from its camera
-  counts less) with vergence → gaze held during blinks → One Euro smoothing → wink-aware eyelid linking.
+- **Recording:** each camera frame is labelled with where the dot is relative to your head (SteamVR head pose),
+  plus eyelid, squint and wide values from the prompts, including slow ramps for in-between values.
+- **Model:** one small neural network for both eyes (the right eye is mirrored). It predicts gaze plus its own
+  uncertainty, openness, squint and wide. Heavy augmentation simulates headset slip and lighting changes.
+- **Live:** per-eye calibration → confidence-weighted blend of both eyes (an eye turned away from its camera
+  counts less) → gaze held steady during blinks → One Euro smoothing → wink-aware eyelid linking →
+  sent to the VRCFT module over UDP (127.0.0.1:8890).

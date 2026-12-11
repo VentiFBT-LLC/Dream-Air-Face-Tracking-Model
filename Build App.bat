@@ -81,7 +81,7 @@ if not errorlevel 1 goto have_torch
 set "TRAIN_OK=no"
 "%VPY%" -m eyetrack.selftest_train >> "%LOG%" 2>&1
 if not errorlevel 1 set "TRAIN_OK=yes"
-if "%TRAIN_OK%"=="no" echo  Note: the training test failed (the app still works). Send build_log.txt to Claude.
+if "%TRAIN_OK%"=="no" echo  Note: the training test failed (the app still works). Send build_log.txt for help.
 
 rem ---------------------------------------------------------------- 4. build
 echo  [4/6] Building the app...
@@ -128,9 +128,9 @@ echo.
 echo  ============================================================
 echo   Done!  Your app is:  App\DreamAirEyeTracking.exe
 if "%TRAIN_OK%"=="yes" echo   Training tools: OK
-if "%TRAIN_OK%"=="no"  echo   Training tools: NOT working - send build_log.txt to Claude
+if "%TRAIN_OK%"=="no"  echo   Training tools: NOT working - see build_log.txt
 if "%MODULE_OK%"=="yes" echo   VRCFT module: installed (restart VRCFaceTracking)
-if "%MODULE_OK%"=="no"  echo   VRCFT module: NOT built - tell Claude (build_log.txt)
+if "%MODULE_OK%"=="no"  echo   VRCFT module: NOT built - see build_log.txt
 echo  ============================================================
 echo.
 explorer "%ROOT%App"
