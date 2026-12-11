@@ -11,7 +11,21 @@ Everyone trains their own model. A model trained on someone else's eyes won't wo
 - Windows 10 or 11 and an **NVIDIA graphics card** (RTX 30 series or newer recommended). Training runs on the GPU.
 - **Pimax Dream Air** with **SRanibro** for the eye cameras, and **SteamVR**.
 - **VRCFaceTracking** installed through Steam.
-- About **10 GB** of free disk space and an internet connection for the first build.
+- About **10 GB** of free disk space and an internet connection for the first build (see below).
+
+### What the 10 GB is for
+
+| What | Size |
+|---|---|
+| **PyTorch with NVIDIA GPU support**: the training engine, and the biggest part | about 5–6 GB |
+| Python, the other libraries, and .NET (to build the VRCFT module) | about 1 GB |
+| The built app itself | about 0.5 GB |
+| **Your recordings**: about 0.3 GB per session (5 sessions plus a few top-ups) | about 2 GB |
+| Your trained model | a few MB |
+
+Total: about **8–9 GB**. The tools are a one-time download kept in `build-tools\`, and later updates reuse them.
+Only the recordings keep growing as you record more sessions. You can delete old ones in `App\data\sessions\`
+if you need the space back.
 
 ## 1. Build the app
 
