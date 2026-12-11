@@ -6,6 +6,9 @@ squint, wide and pupils to VRChat through VRCFaceTracking (VRCFT).
 
 Everyone trains their own model. A model trained on someone else's eyes won't work well for you.
 
+> **Unofficial project.** Not affiliated with, endorsed by, or supported by Pimax. "Pimax" and "Dream Air" are
+> trademarks of their owner and are used here only to say which headset this works with.
+
 ## What you need
 
 - Windows 10 or 11 and an **NVIDIA graphics card** (RTX 30 series or newer recommended). Training runs on the GPU.
@@ -126,3 +129,35 @@ Your recordings and model are your own eye data. Don't share the `App\data` or `
 - **Live:** per-eye calibration → confidence-weighted blend of both eyes (an eye turned away from its camera
   counts less) → gaze held steady during blinks → One Euro smoothing → wink-aware eyelid linking →
   sent to the VRCFT module over UDP (127.0.0.1:8890).
+
+## Contributing
+
+Improvements are welcome! Fork the repo, make your changes, and open a **pull request**. Please describe
+what you changed and how you tested it (gaze error and blink accuracy before and after help a lot).
+
+Never commit recordings, trained models or `config.json`. They're personal eye data and are excluded
+by `.gitignore`.
+
+## Credits and third-party software
+
+All code in this repository was written for this project. It doesn't contain code copied from SRanibro,
+Baballonia, EyeTrackVR or VRCFaceTracking; it only talks to them (SRanibro's camera stream, Baballonia's
+OSC output, and the VRCFaceTracking module interface).
+
+The build downloads these libraries, each under its own license: PyTorch (BSD), ONNX and ONNX Runtime
+(Apache 2.0 / MIT), OpenCV (Apache 2.0), NumPy (BSD), Pillow (MIT-CMU), OpenVR (BSD), PyInstaller
+(GPL with an exception that allows building apps under any license) and Microsoft .NET (MIT).
+The VRCFT module is built against the VRCFaceTracking files already installed on your PC; none are included here.
+
+Smoothing uses the published "One Euro Filter" technique (Casiez, Roussel & Vogel, 2012).
+
+## License
+
+Copyright (C) 2026 Venti FBT LLC
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+**GNU General Public License version 3** (see [`LICENSE`](LICENSE)).
+
+In short: anyone may use, study, change and share it. If you share a copy or a modified version,
+it must stay under the same license with its full source code available for free.
+It comes with **no warranty**.
