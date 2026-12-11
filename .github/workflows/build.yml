@@ -37,11 +37,10 @@ jobs:
       - name: Build DreamAirEyeTracking.exe
         run: pyinstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --hidden-import PIL._tkinter_finder app.py
 
-      - name: Package zip
+      - name: Package release zip (full app source + Build App.bat)
         shell: pwsh
         run: |
-          Copy-Item README.md dist/DreamAirEyeTracking/README.md
-          Compress-Archive -Path dist/DreamAirEyeTracking -DestinationPath DreamAirEyeTracking-windows.zip
+          git archive --format=zip --prefix=DreamAirEyeTracking/ -o DreamAirEyeTracking.zip HEAD
 
       - name: Self-test the built app
         shell: pwsh
@@ -56,6 +55,11 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: Dream Air Eye Tracking (build ${{ github.run_number }})
-          body: Download DreamAirEyeTracking-windows.zip below, extract it, and run DreamAirEyeTracking.exe.
-          files: DreamAirEyeTracking-windows.zip
+          body: |
+            **How to install:** download **DreamAirEyeTracking.zip** below, unzip it, close VRCFaceTracking, and double-click **Build App.bat**. Full instructions are in the README inside.
+
+            **Needs:** Windows 10/11, an NVIDIA GPU, Pimax Dream Air with SRanibro, SteamVR, VRCFaceTracking (Steam) and about 10 GB free space.
+
+            Everyone records and trains their own model. Unofficial project, not affiliated with Pimax. Licensed under GPL-3.0.
+          files: DreamAirEyeTracking.zip
           make_latest: true
