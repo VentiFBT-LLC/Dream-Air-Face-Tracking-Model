@@ -139,7 +139,7 @@ exit /b 0
 
 :failed
 echo.
-echo  Build stopped. Send build_log.txt to Claude to look at.
+echo  Build stopped. Send build_log.txt to whoever gave you this app.
 echo Build FAILED %date% %time% >> "%LOG%"
 pause
 exit /b 1
