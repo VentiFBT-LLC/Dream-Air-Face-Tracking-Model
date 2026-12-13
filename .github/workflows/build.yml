@@ -30,6 +30,7 @@ jobs:
         shell: pwsh
         env:
           CUDA_VISIBLE_DEVICES: "-1"
+          PYTHONIOENCODING: utf-8   # test output has ° and − in it; the runner's console is cp1252
         run: |
           $failed = @()
           foreach ($t in Get-ChildItem tests/test_*.py) {
