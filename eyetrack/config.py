@@ -11,12 +11,16 @@ else:                                       # running from source
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
-CONFIG_VERSION = 5
-# settings whose defaults changed; an older config.json gets these reset to the new defaults
+CONFIG_VERSION = 6
+# settings whose defaults changed, or that are gone; an older config.json gets these reset to the new defaults
+# (a key no longer in DEFAULTS is removed)
 _UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"), ("recorder", "ramp_seconds")],
              3: [("live", "lid_min_cutoff"), ("live", "lid_beta")],
              4: [("live", "auto_drift"), ("live", "background_training")],
-             5: [("live", "save_play_frames")]}
+             5: [("live", "save_play_frames")],
+             6: [("recorder", "fixation_record_s"),
+                 ("live", "auto_drift"), ("live", "drift_max_deg"), ("live", "background_training"),
+                 ("live", "save_play_frames"), ("live", "play_dir"), ("live", "play_keep_frames")]}
 
 DEFAULTS = {
     "config_version": CONFIG_VERSION,
@@ -35,10 +39,14 @@ DEFAULTS = {
         "grid_cols": 7,
         "grid_rows": 5,
         "fixation_settle_s": 0.7,
-        "fixation_record_s": 1.0,
+        "fixation_record_s": 1.5,
         "pursuit_seconds": 20.0,
         "eyelid_settle_s": 3.0,
         "eyelid_step_s": 3.5,
+        "wink_settle_s": 2.0,
+        "wink_step_s": 4.5,
+        "check_yaw_deg": 20.0,       # gaze check dots, degrees from straight ahead
+        "check_pitch_deg": 15.0,
         "blink_natural_s": 6.0,
         "ramp_seconds": 8.0,
         "texture_width_px": 800,
@@ -71,7 +79,7 @@ DEFAULTS = {
         "gaze_beta": 0.04,           # One Euro filter: higher = less lag on fast moves
         "lid_min_cutoff": 6.0,
         "lid_beta": 1.0,
-        "pupils": True,              # measure pupil size from the image -> PupilDilation
+        "pupils": True,              # measure pupil size from the image -> PupilDilation (near the model's pupil when it has one)
         "blink_close_below": 0.35,   # openness below this counts as closed (gaze is held)
         "wink_enabled": True,
         "lid_link": 0.65,
@@ -84,13 +92,27 @@ DEFAULTS = {
         "brow_link": 0.6,
         "brow_gain": 0.0,            # eyebrows off: the cameras barely see them
         "auto_eyelids": True,        # keep adapting the "fully open" level while playing
-        "auto_drift": False,         # slowly keep average gaze where it was after calibration
-        "drift_max_deg": 3.0,
+        "auto_align": True,          # keep the gaze aligned by itself after the headset is put back on, or slips
+        "align_max_deg": 5.0,        # ... but never shift it more than this either way
         "slip_warn_px": 7.0,         # headset moved this much (camera pixels) -> ask for quick calibrate
-        "save_play_frames": False,   # keep some camera frames from normal use for background training
-        "play_dir": "data/play",
-        "play_keep_frames": 60000,
-        "background_training": False, # train gently in the background while live tracking runs (experimental)
+        # each eye on its own ("independent") or one fused gaze plus vergence, eyelids pulled together ("fused")
+        "eye_mode": "independent",
+        "borrow_blend_ms": 100.0,    # independent: an eye that was lost blends back to its own gaze over this long
+        "borrow_offset_decay_s": 1.0,  # independent: a lost eye borrows the other's gaze plus their last offset, fading
+        "blink_pair_ms": 80.0,       # independent: both eyes starting to close this close together is one blink
+        "max_divergence_deg": 12.0,  # independent: eyes pointing apart more than this is not physical
+        "outlier_gate": True,        # drop gaze readings the model is unsure of, or that jump for one frame
+        "gate_logvar_abs": -2.5,     # an eye's gaze is dropped above this log-variance
+        "gate_logvar_rel": 2.0,      # ... or this far above its running median
+        "max_vergence_deg": 10.0,    # fused: eyes further apart than this, the less sure one is dropped
+        "max_pitch_diff_deg": 6.0,   # eyes split vertically more than this, the less sure one is dropped
+        "jump_deg": 8.0,             # a gaze jump bigger than this waits for the next frame to confirm it
+        "jump_confirm_deg": 3.0,
+        "jump_confirm_frames": 1,
+        "jump_max_held_frames": 6,
+        "lid_confirm_frames": 2,     # frames an eyelid must read closed before a one-eye blink counts
+        "hold_ms": 150.0,            # without a usable gaze for longer than this, the gaze counts as lost
+        "pair_wait_ms": 3.0,         # a new frame of one eye waits this long for the other eye's frame
         "squint_gain": 1.0,
         "wide_gain": 1.0,
     },

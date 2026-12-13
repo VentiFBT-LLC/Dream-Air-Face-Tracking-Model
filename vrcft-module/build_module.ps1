@@ -62,24 +62,37 @@ if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 & $dotnet build (Join-Path $Root "vrcft-module\DreamAirModule.csproj") -c Release -o $out "-p:VRCFT_DIR=$ref" "-p:VRCFT_TFM=$tfm"
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $out "DreamAirModule.dll"))) { Write-Output "MODULE: build failed"; exit 4 }
 
-# 5. install into VRCFaceTracking + make a .zip for "Install Module from .zip"
+# 5. install into VRCFaceTracking as VRCFT installs registry modules: CustomLibs\<ModuleId>\ with the DLL and module.json
+#    (earlier builds dropped the DLL loose into CustomLibs; that copy is removed so the module isn't loaded twice)
+$moduleId = "5f1d2c7e-0d3a-4c1e-9a43-6e2b8d7a1f01"
+$moduleJson = [ordered]@{
+    ModuleId = $moduleId; LastUpdated = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss+00:00"); Version = "1.1.0"
+    IsLocal = $true; Downloads = 0; Ratings = 0; Rating = 0.0
+    AuthorName = "Venti FBT LLC"; ModuleName = "Dream Air Eye Tracking"
+    ModuleDescription = "Personal Dream Air eye tracking: gaze, eyelids, wide, squint, pupils, eyebrows."
+    UsageInstructions = "Run Dream Air Eye Tracking and start live tracking. Remove other eye tracking modules; only one module can supply eyes."
+    DownloadUrl = ""; ModulePageUrl = "https://github.com/VentiFBT-LLC/Dream-Air-Face-Tracking-Model"
+    DllFileName = "DreamAirModule.dll"; FileHash = $null
+} | ConvertTo-Json
+$utf8 = New-Object System.Text.UTF8Encoding($false)
 $custom = Join-Path $env:APPDATA "VRCFaceTracking\CustomLibs"
-New-Item -ItemType Directory -Force -Path $custom | Out-Null
+$target = Join-Path $custom $moduleId
 $installed = $true
-try { Copy-Item (Join-Path $out "DreamAirModule.dll") $custom -Force } catch { $installed = $false; Write-Output "MODULE: couldn't copy into VRCFT (is VRCFaceTracking open?)" }
+try {
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    Copy-Item (Join-Path $out "DreamAirModule.dll") $target -Force
+    [System.IO.File]::WriteAllText((Join-Path $target "module.json"), $moduleJson, $utf8)
+    $loose = Join-Path $custom "DreamAirModule.dll"
+    if (Test-Path $loose) { Remove-Item $loose -Force; Write-Output "MODULE: removed the old loose copy $loose" }
+} catch { $installed = $false; Write-Output "MODULE: couldn't install into VRCFT (is VRCFaceTracking open?) $($_.Exception.Message)" }
 $zipDir = Join-Path $Tools "module-zip"
 if (Test-Path $zipDir) { Remove-Item $zipDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
 Copy-Item (Join-Path $out "DreamAirModule.dll") $zipDir
-@{
-    ModuleId = "5f1d2c7e-0d3a-4c1e-9a43-6e2b8d7a1f01"; ModuleName = "Dream Air Eye Tracking"; AuthorName = "Venti"
-    ModuleDescription = "Personal Dream Air eye tracking: gaze, eyelids, wide, squint, pupils, eyebrows."
-    DllFileName = "DreamAirModule.dll"; Version = "1.0.0"; LastUpdated = (Get-Date).ToString("s")
-    UsageInstructions = "Run Dream Air Eye Tracking and start live tracking."
-} | ConvertTo-Json | Set-Content (Join-Path $zipDir "module.json") -Encoding UTF8
+[System.IO.File]::WriteAllText((Join-Path $zipDir "module.json"), $moduleJson, $utf8)
 $zip = Join-Path $Root "App\DreamAirVRCFTModule.zip"
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "App") | Out-Null
 Compress-Archive -Path (Join-Path $zipDir "*") -DestinationPath $zip -Force
-if ($installed) { Write-Output "MODULE: installed into $custom" }
+if ($installed) { Write-Output "MODULE: installed into $target" }
 Write-Output "MODULE: OK"
-exit 0
+exit $(if ($installed) { 0 } else { 5 })

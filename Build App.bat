@@ -79,7 +79,7 @@ if not errorlevel 1 goto have_torch
 "%VPY%" -m pip install onnx >> "%LOG%" 2>&1
 :have_torch
 set "TRAIN_OK=no"
-"%VPY%" -m eyetrack.selftest_train >> "%LOG%" 2>&1
+"%VPY%" -u -m facet_eye.selftest >> "%LOG%" 2>&1
 if not errorlevel 1 set "TRAIN_OK=yes"
 if "%TRAIN_OK%"=="no" echo  Note: the training test failed (the app still works). Send build_log.txt for help.
 

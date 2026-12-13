@@ -11,3 +11,5 @@ build-tools/
 App/
 build_log.txt
 app_log.txt
+obj/
+bin/
