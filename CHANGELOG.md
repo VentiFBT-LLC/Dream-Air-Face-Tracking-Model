@@ -1,0 +1,54 @@
+# Changelog
+
+## Build 31 (app 0.5.0)
+
+The eye tracking developed in Facet is now part of this app. **Retrain after updating:** older models still load,
+but a new model is cropped around each eye, scores itself on a recording it didn't learn from, and can learn your
+pupil position.
+
+### Recording
+- New session (about 7.5 minutes): dots in two halves, the outer dots again, a moving dot, eyelids closed, tight,
+  three-quarters, half and a quarter open, winks, squint and wide at the centre and at the edges, slow ramps, normal
+  blinking and check dots.
+- In-between eyelids: a picture shows how far to close your eyes.
+- Guided slow blink: a tone falls as you close and rises as you open.
+- The prompts now move with your head, so a small head movement no longer spoils a recording.
+- Fixed the flickering prompt panel in the headset.
+- A recording stopped before the end is no longer kept. Only complete recordings are used for training.
+- **Manage recordings...**: see your recordings and calibration sections, and delete the ones that went wrong
+  (they go to the Recycle Bin). The next training then starts fresh.
+- **Mark your pupils...**: click your pupil, or outline the iris and eyelids, in frames from your recordings, hardest
+  first. The model learns where your pupil is from these marks.
+
+### Training
+- New trainer: an eye crop per eye, scoring on a held-out recording, and the current model kept when the new one
+  scores worse. The training test in Build App.bat uses it.
+- After a new model, the calibration is measured again from your calibration sections.
+- Removed: "Keep training" and training in the background during live tracking.
+
+### Live tracking
+- Each eye is tracked on its own. Bad frames are caught before they reach your avatar, the other eye fills in during
+  a glitch, a wink isn't taken for a blink, and the eyelids can't jitter shut while open.
+- Five-point eyelid calibration (closed, a quarter, half, three-quarters and open).
+- **Keep gaze aligned** (on by default) slowly corrects small headset shifts, up to 5°. It replaces the drift
+  correction.
+- The camera preview shows the model's pupil point once the model has learned it.
+
+### Calibration sections (new tab)
+- Eyes open and closed, In-between eyelids, Winks, Blinks, Squint and wide, and Looking around, plus Recentre gaze and
+  Set wide neutral. Each one measures one thing in the headset and saves it into your calibration at once. Its frames
+  are kept as a recording for training.
+
+### VRCFaceTracking module
+- Installed into its own folder, `CustomLibs\5f1d2c7e-0d3a-4c1e-9a43-6e2b8d7a1f01\`, with `module.json`, the same way
+  VRCFT installs modules. An older loose `DreamAirModule.dll` is removed. Restart VRCFaceTracking after building, and
+  keep only one eye tracking module turned on.
+
+### Settings (config.json)
+- New under `live`: `eye_mode` (`independent` or `fused`), `auto_align`, `align_max_deg`, `outlier_gate` and the
+  bad-frame settings.
+- Removed: `auto_drift`, `drift_max_deg`, `background_training`, `save_play_frames`, `play_dir`, `play_keep_frames`.
+- Each dot is now held for 1.5 seconds (was 1.0). Existing settings files are updated when the app starts.
+
+## Build 30 and earlier
+See the [releases page](https://github.com/VentiFBT-LLC/Dream-Air-Face-Tracking-Model/releases).
