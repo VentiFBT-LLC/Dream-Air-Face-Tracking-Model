@@ -7,6 +7,10 @@ Output: data/sessions/<date_time>/
     left.bin, right.bin  raw JPEG frames exactly as SRanibro sent them
     labels.csv           one row per saved frame (where to find it + what you were doing)
     meta.json            settings, timings and frame counts
+
+Only a recording that reaches its end is kept: one that stops early is removed (to the Recycle Bin),
+as in Facet's eye tracking (app/Eye/EyeSessionWriter.cs EyeRecording), whose cues (guided tone, eyelid
+picture, voice) this follows.
 """
 import argparse
 import csv
@@ -15,14 +19,18 @@ import math
 import queue
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
+from facet_eye.data import LABEL_VERSION
+
 from .config import load_config, resolve_path
 from .mjpeg import open_eye_readers
+from . import recordings
 from .overlay import DesktopDisplay, Geometry, NullDisplay, Renderer, SteamVRDisplay, Voice, beep
 from .eyecheck import EyeVisibility
-from .protocol import build_protocol, total_seconds
+from .protocol import build_protocol, guide_ticks, total_seconds
 
 CSV_FIELDS = ["frame_id", "eye", "byte_offset", "byte_len", "stream_seq", "t_session", "step_index",
               "kind", "phase", "settle", "target_yaw_deg", "target_pitch_deg", "target_x_m", "target_y_m",
@@ -105,14 +113,32 @@ def make_geometry(rc):
     return Geometry(rc["overlay_distance_m"], rc["grid_yaw_deg"], rc["grid_pitch_deg"], rc["texture_width_px"])
 
 
+class _Stopped(Exception):
+    """The run ends before its last step; the message says why."""
+
+
+def _new_folder(root):
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    folder, k = root / stamp, 2
+    while folder.exists():
+        folder, k = root / f"{stamp}_{k}", k + 1
+    return folder
+
+
 def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
-                stop_event=None, log=print, max_seconds=None, steps=None):
-    """Runs one recording session. Returns the session folder, or None if it couldn't start.
+                stop_event=None, log=print, max_seconds=None, steps=None, meta_extra=None, on_step=None):
+    """Runs one recording session. Returns the session folder when the run reached its end, else None.
 
     readers         (left, right) LatestFrameReader, already started (not stopped here)
     display_factory callable(geometry) -> display (SteamVRDisplay / DesktopDisplay / NullDisplay / ...)
-    stop_event      threading.Event to stop early (what's recorded so far is kept)
+    stop_event      threading.Event to stop early
     max_seconds     stop after this long (testing)
+    steps           the script (default: the full session, or the short test one when quick)
+    meta_extra      extra meta.json keys, e.g. {"section": "lids"} or {"topup": True}
+    on_step         on_step(index, step, t_in_step, settle), called every loop tick on this thread
+
+    A run that stops early (stop_event, max_seconds, SteamVR closing, an error) has its folder removed
+    (recordings.remove): only a recording that reaches the end is used for training.
     """
     stop_event = stop_event or threading.Event()
     rc = cfg["recorder"]
@@ -143,9 +169,10 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
         log("Is SteamVR running? (Or tick 'Show on monitor instead of VR' to test.)")
         return None
 
-    folder = resolve_path(rc["data_dir"]) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    folder = _new_folder(resolve_path(rc["data_dir"]))
     writer = SessionWriter(folder)
-    min_gap = 1.0 / float(rc["save_fps_cap"]) - 0.002 if rc["save_fps_cap"] else 0.0
+    cap = rc.get("save_fps_cap", 60)
+    min_gap = 1.0 / float(cap) - 0.002 if cap else 0.0
     eye_readers = {"left": left_r, "right": right_r}
     last_seq = {"left": left_r.get_latest()[0], "right": right_r.get_latest()[0]}
     last_saved = {"left": -1e9, "right": -1e9}
@@ -154,13 +181,13 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
 
     voice = Voice() if rc.get("voice", True) else None
     t_session = time.perf_counter()
-    aborted = False
+    stopped = None   # why the run ended early
     prev_phase = None
     try:
         for idx, step in enumerate(steps):
             log(f"[{idx + 1}/{len(steps)}] {step.text}")
-            if voice and (step.kind not in ("fixation",) or step.phase != prev_phase):
-                voice.say(step.say or step.text.replace("...", "."))
+            if voice and (step.kind != "fixation" or step.phase != prev_phase):
+                voice.say(step.say or step.text.replace("...", ".").replace("\n", " "))
             prev_phase = step.phase
             t0 = time.perf_counter()
             shown_state, last_push = None, 0.0
@@ -171,9 +198,13 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                 t = now - t0
                 if t >= step.duration:
                     break
-                if stop_event.is_set() or (max_seconds and now - t_session > max_seconds):
-                    raise KeyboardInterrupt
+                if stop_event.is_set():
+                    raise _Stopped("stopped")
+                if max_seconds and now - t_session > max_seconds:
+                    raise _Stopped("time limit reached")
                 settle = t < step.settle
+                if on_step is not None:
+                    on_step(idx, step, t, settle)
 
                 target = step.target_at(t)
                 scale = 1.0 + 2.0 * (1.0 - t / step.settle) if (step.shrink_dot and settle and step.settle > 0) else 1.0
@@ -187,18 +218,23 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                 if step.beep_start and not settle and "start" not in beeped:
                     beeped.add("start")
                     beep(520, 120)
+                guide_ticks(step, t, beeped, beep)
+                # the eyelid picture in steps of 0.05: redrawn as a guided ramp moves, not every tick
+                lid = step.guide_level(t)
+                if lid is not None:
+                    lid = round(lid * 20) / 20
                 state = (step.text, None if target is None else (round(target[0], 2), round(target[1], 2)),
-                         round(scale, 2), countdown)
+                         round(scale, 2), countdown, lid)
                 if state != shown_state and (shown_state is None or now - last_push >= 1 / 20):
-                    display.show(renderer.render(step.text, target, scale, countdown))
+                    display.show(renderer.render(step.text, target, scale, countdown, lid=lid))
                     shown_state, last_push, shown_target = state, now, target
                 if not display.poll():
-                    raise KeyboardInterrupt
+                    raise _Stopped("SteamVR closed")
 
                 for frac in step.beeps_at:
                     tb = step.settle + frac * (step.duration - step.settle)
-                    if tb <= t and tb not in beeped:
-                        beeped.add(tb)
+                    if tb <= t and f"at{frac}" not in beeped:
+                        beeped.add(f"at{frac}")
                         beep(760, 150)
                         if voice and step.say_mid:
                             voice.say(step.say_mid)
@@ -219,9 +255,8 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                         has_t = shown_target is not None
                         p_yaw, p_pitch = shown_target if has_t else (None, None)
                         x_m, y_m = geo.plane_xy(p_yaw, p_pitch) if has_t else (None, None)
-                        h_yaw, h_pitch = p_yaw, p_pitch
-                        if has_t and hasattr(display, "head_angles"):
-                            h_yaw, h_pitch = display.head_angles(shown_target)
+                        # the panel is head-locked: the dot's direction from the head follows from the plane
+                        h_yaw, h_pitch = geo.head_angles(p_yaw, p_pitch) if has_t else (None, None)
                         row = {
                             "stream_seq": seq, "t_session": round(t_arr - t_session, 5), "step_index": idx,
                             "kind": step.kind, "phase": step.phase, "settle": int(settle),
@@ -236,9 +271,13 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
                 time.sleep(0.001)
             if step.beep_end:
                 beep(990, 180)
+    except _Stopped as exc:
+        stopped = str(exc)
     except KeyboardInterrupt:
-        aborted = True
-        log("Stopped early. What was recorded so far is kept.")
+        stopped = "stopped"
+    except Exception as exc:
+        stopped = f"error: {exc}"
+        log(traceback.format_exc())
     finally:
         try:
             display.close()
@@ -248,22 +287,34 @@ def run_session(cfg, readers, display_factory, quick=False, note="", ipd=None,
             voice.close()
         writer.close()
 
+    config = dict(cfg)
+    config["label_version"] = LABEL_VERSION
     meta = {
-        "started": started, "ended": datetime.now().isoformat(timespec="seconds"), "aborted": aborted,
-        "quick": quick, "note": note, "ipd_mm": ipd,
+        "started": started, "ended": datetime.now().isoformat(timespec="seconds"), "aborted": stopped is not None,
+        "quick": quick, "topup": note == "top-up", "note": note, "ipd_mm": ipd,
         "frames_saved": writer.counts, "frames_dropped_by_writer": writer.dropped,
         "geometry": {"distance_m": geo.d, "width_m": geo.width_m, "height_m": geo.height_m,
-                     "center_y_m": geo.center_y_m, "texture_px": [geo.tex_w, geo.tex_h]},
-        "config": cfg,
+                     "center_y_m": geo.center_y_m, "texture_px": [geo.tex_w, geo.tex_h], "head_locked": True},
+        "config": config,
         "steps": [{"phase": s.phase, "kind": s.kind, "duration": s.duration, "settle": s.settle,
                    "target": s.target, "record": s.record} for s in steps],
     }
-    with open(folder / "meta.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2, default=str)
-    log(f"Saved {writer.counts['left']} left + {writer.counts['right']} right frames.")
-    if writer.dropped:
-        log(f"Warning: {writer.dropped} frames dropped because the disk couldn't keep up.")
-    return folder
+    meta.update(meta_extra or {})
+    try:
+        with open(folder / "meta.json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, default=str)
+    except OSError as exc:
+        log(f"The recording's meta.json could not be written: {exc}")
+    if stopped is None:
+        log(f"Saved {writer.counts['left']} left + {writer.counts['right']} right frames.")
+        if writer.dropped:
+            log(f"Warning: {writer.dropped} frames dropped because the disk couldn't keep up.")
+        return folder
+    # not finished: never trained on. meta.json (written above) says aborted, so the trainer leaves it out if it stays.
+    why = recordings.remove(folder)
+    log(f"Recording stopped early ({stopped}), so it was not kept: only a recording that reaches the end is used for training."
+        + ("" if why is None else f" It could not be deleted ({why}); it is left out of training."))
+    return None
 
 
 def main(argv=None):

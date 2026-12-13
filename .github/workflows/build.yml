@@ -23,19 +23,26 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install onnx
 
-      - name: Test recorder against the fake eye stream
+      - name: Tests (recording, live processing, calibration sections, pupil marks, recordings, trainer)
         shell: pwsh
+        env:
+          CUDA_VISIBLE_DEVICES: "-1"
         run: |
-          $srv = Start-Process python -ArgumentList '-m','eyetrack.fake_stream','--port','5556' -PassThru -WindowStyle Hidden
-          Start-Sleep -Seconds 4
-          python -m eyetrack.recorder --quick --headless --max-seconds 12
-          $code = $LASTEXITCODE
-          Stop-Process -Id $srv.Id -Force
-          exit $code
+          $failed = @()
+          foreach ($t in Get-ChildItem tests/test_*.py) {
+            Write-Host "== $($t.Name)"
+            python -u $t.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $t.Name }
+          }
+          python -u -m facet_eye.selftest
+          if ($LASTEXITCODE -ne 0) { $failed += "facet_eye.selftest" }
+          if ($failed.Count) { Write-Host "FAILED: $($failed -join ', ')"; exit 1 }
 
       - name: Build DreamAirEyeTracking.exe
-        run: pyinstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --hidden-import PIL._tkinter_finder app.py
+        run: pyinstaller --noconfirm --windowed --name DreamAirEyeTracking --collect-all openvr --collect-all onnxruntime --hidden-import PIL._tkinter_finder --exclude-module torch --exclude-module onnx app.py
 
       - name: Package release zip (full app source + Build App.bat)
         shell: pwsh

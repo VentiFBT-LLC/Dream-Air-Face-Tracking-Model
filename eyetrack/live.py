@@ -1,33 +1,53 @@
-"""Live eye tracking: camera frames -> your model -> clean-up -> VRCFT (EyeTrackVR module).
+"""Live eye tracking: camera frames -> your model -> calibration -> clean-up -> VRCFT.
 
-Clean-up steps, in order:
-  1. per-eye calibration (recenter / 5-dot fit, done in a few seconds each time you put the headset on)
-  2. confidence: each eye's model also says how sure it is; a closing or badly-seen eye counts less
-  3. both eyes combined into one steady gaze direction + a small, smoothed vergence
-     (fixes the "one eye looks away from its camera" problem: the other eye carries it)
-  4. blink-safe: while eyes are closed the gaze is held instead of flying around
-  5. One Euro filters: very smooth when still, fast when you actually move your eyes
-  6. eyelids pulled together unless it's a real wink; squint and wide never both at once
+Ported from Facet's eye tracking (app/Eye/EyeModel.cs, EyePreprocess.cs EyeInputSpec, EyePost.cs, EyeFilters.cs,
+EyeEngine.cs, EyeProtocol.cs EyeQuickCalibration), which built on this app's earlier live.py.
+
+Steps, in order:
+  1. the model (facet-eye v3: each eye's crop; older models: the whole frame), reloaded when the trainer writes a new one
+  2. the per-eye calibration (calibration.json: gaze fit, recentre, the eyelid curve, squint and wide ranges)
+  3. the outlier gate: gaze readings the model is unsure of, eyes pointing apart, and one-frame jumps are dropped
+  4. "independent" (default): each eye's own gaze and eyelid; a lost eye borrows the other's gaze; both eyes starting
+     to close together is a blink; a measured wink never pulls the open eye shut.
+     "fused": one confident gaze plus a small vergence, eyelids pulled together unless it's a real wink
+  5. One Euro filters, eyelids that never slow down a blink, the auto-align (keep gaze aligned), pupils
 """
 import json
 import math
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
-from .config import resolve_path
-from .dataset import prep_u8, to_input
+from facet_eye.data import crop_px, eye_direction, prep_eye, to_input
+
+from .calibration import WINK_OPEN_ABOVE_DEFAULT, EyeCalibration, SECTION_GAZE, SECTION_RECENTRE
+from .config import DEFAULTS, resolve_path
 from .mjpeg import decode_gray
 from .osc import OscSender
 
 EYES = ("left", "right")
+NAN = float("nan")
+_LIVE = DEFAULTS["live"]
+# a camera frame older than this counts as that eye missing
+STALE_FRAME_S = 0.5
+
+
+def _clip(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def _isnan(v):
+    return v != v
 
 
 # --------------------------------------------------------------------------- filters
 class OneEuro:
+    """One Euro filter (Casiez, Roussel & Vogel, 2012). The first sample passes through."""
+
     def __init__(self, min_cutoff=1.0, beta=0.0, d_cutoff=1.0):
         self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
         self.x = None
@@ -40,7 +60,12 @@ class OneEuro:
         return 1.0 / (1.0 + tau / dt)
 
     def reset(self):
+        """The next sample passes through (the derivative is kept)."""
         self.x, self.t = None, None
+
+    def set(self, x, t):
+        """Sets the state without filtering."""
+        self.x, self.t = x, t
 
     def __call__(self, x, t):
         if self.x is None:
@@ -57,297 +82,807 @@ class OneEuro:
         return self.x
 
 
-class LidFilter:
-    """Eyelid smoothing that never slows down a blink.
+# The highest "under this the eye is shut" level: above it only a fast drop latches a blink, so a lid lowered slowly or
+# held half-way shows as it is instead of snapping shut. The lowest close-below the blink section sets is CLOSE_BELOW_MIN.
+CLOSE_BELOW_MAX = 0.35
+CLOSE_BELOW_MIN = 0.2
 
-    Closing follows the model instantly; opening is smoothed. A quick drop counts as a blink
-    and is shown fully closed for at least `min_closed_s`, so even very fast blinks reach the
-    avatar (VRChat only samples the value now and then).
+
+class LidFilter:
+    """Eyelid smoothing that never slows down a blink: closing follows at once, opening is smoothed, and a quick drop is a
+    blink held fully closed for at least min_closed_s (VRChat only samples the value now and then).
+
+    The blink condition: a fall of at least `drop` within the window to under 0.6, or under `close_below` (never above
+    CLOSE_BELOW_MAX). `confirm_frames`: the latch needs that many frames in a row meeting the condition, unless the caller
+    says the frame is part of a blink of both eyes. `keep_closed`: a latched blink is not released this frame (the other
+    eye of a blink of both eyes is still shut).
     """
 
     def __init__(self, min_cutoff, beta, drop=0.3, window_s=0.12, min_closed_s=0.09, close_below=0.35):
         self.open_f = OneEuro(min_cutoff, beta)
         self.drop, self.window_s, self.min_closed_s, self.close_below = drop, window_s, min_closed_s, close_below
-        self.hist = []
+        self.confirm_frames = 1
+        self.hist = []           # [(t, x)] within the window
         self.value = None
         self.blink_until = 0.0
         self.in_blink = False
+        self.blink_start = float("-inf")
+        self._run = 0
 
-    def __call__(self, x, t):
-        self.hist = [(tt, v) for tt, v in self.hist if t - tt <= self.window_s] + [(t, x)]
-        recent_max = max(v for _, v in self.hist)
-        if (recent_max - x >= self.drop and x < 0.6) or x < self.close_below:
+    @property
+    def shut_below(self):
+        return min(self.close_below, CLOSE_BELOW_MAX)
+
+    @property
+    def hist_max(self):
+        return max((v for _, v in self.hist), default=float("-inf"))
+
+    @property
+    def hist_last(self):
+        return self.hist[-1][1]
+
+    def blink_condition(self, x, t):
+        """Whether x at t meets the blink condition, without changing the filter."""
+        m = x
+        for tt, v in self.hist:
+            if t - tt <= self.window_s and v > m:
+                m = v
+        return (m - x >= self.drop and x < 0.6) or x < self.shut_below
+
+    def __call__(self, x, t, agreed=False, keep_closed=False):
+        self.hist = [(tt, v) for tt, v in self.hist if t - tt <= self.window_s]
+        self.hist.append((t, x))
+        recent_max = self.hist_max
+        cond = (recent_max - x >= self.drop and x < 0.6) or x < self.shut_below
+        self._run = self._run + 1 if cond else 0
+        if cond and (self.in_blink or self._run >= self.confirm_frames or agreed):
             if not self.in_blink:
                 self.blink_until = t + self.min_closed_s
+                self.blink_start = t
             self.in_blink = True
-        elif self.in_blink and x > 0.5 and t >= self.blink_until:
+        elif self.in_blink and x > 0.5 and t >= self.blink_until and not keep_closed:
             self.in_blink = False
         if self.in_blink or t < self.blink_until:
             self.value = 0.0
-            self.open_f.x, self.open_f.t = 0.0, t
+            self.open_f.set(0.0, t)
             return 0.0
         if self.value is not None and x < self.value:
             self.value = x                     # closing: no lag
-            self.open_f.x, self.open_f.t = x, t
+            self.open_f.set(x, t)
             return x
         self.value = self.open_f(x, t)
         return self.value
 
 
 # --------------------------------------------------------------------------- model
-class Predictor:
-    """Runs model.onnx; reloads it automatically when the trainer writes a new one."""
+class InputSpec:
+    """How a model wants its input made, from its model_meta.json. Older models (no "format"): the whole frame. facet-eye
+    v3: each eye's crop rectangle first. Then both: INTER_AREA to size x size, the right eye mirrored, to_input."""
+    FORMAT = "facet-eye"
+    VERSION = 3
 
-    def __init__(self, models_dir, log=print):
+    def __init__(self, size=112, mirror_right=True, crop=None):
+        self.size, self.mirror_right, self.crop = size, mirror_right, crop
+
+    @property
+    def facet_model(self):
+        """A facet-eye v3 model (held-out metrics, a crop per eye); False for older models."""
+        return self.crop is not None
+
+    @classmethod
+    def from_meta(cls, meta):
+        """(spec, None), or (None, what to tell the user) when this app can't run the model."""
+        meta = meta or {}
+
+        def num(k):
+            v = meta.get(k)
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        s = num("input_size")
+        size = int(s) if s is not None and 8 <= s <= 1024 and s == math.floor(s) else 112
+        m = meta.get("right_eye_mirrored")
+        mirror = m if isinstance(m, bool) else True
+        fmt = meta.get("format")
+        if fmt is None:
+            return cls(size, mirror, None), None
+        if fmt != cls.FORMAT:
+            return None, f"This eye model's format ({fmt}) is not one this app knows."
+        version = num("version") or 0.0
+        if math.floor(version) > cls.VERSION:
+            return None, "This eye model needs a newer version of this app."
+        if math.floor(version) != cls.VERSION:
+            return None, f"This eye model's version ({version:g}) is not one this app knows."
+        if meta.get("resize") != "area" or meta.get("normalise") != "per_image_std4":
+            return None, (f"This eye model's preprocessing ({meta.get('resize') or '?'}, {meta.get('normalise') or '?'}) "
+                          "is not one this app knows.")
+        inp = meta.get("input")
+        if isinstance(inp, dict) and "channels" in inp and inp["channels"] != ["image", "eye_id"]:
+            return None, "This eye model's input channels are not the ones this app makes."
+        crops = {}
+        cd = meta.get("crop") if isinstance(meta.get("crop"), dict) else {}
+        for e in EYES:
+            r = cd.get(e)
+            ok = isinstance(r, list) and len(r) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in r)
+            if ok:
+                r = [float(v) for v in r]
+                ok = all(0 <= v <= 1 for v in r) and r[2] > r[0] and r[3] > r[1]
+            if not ok:
+                return None, f"This eye model's {e} eye crop is missing or not a rectangle."
+            crops[e] = r
+        return cls(size, mirror, crops), None
+
+    def crop_rect(self, eye, w, h):
+        """The eye's crop in a w x h frame in pixels (x, y, cw, ch), as prep_eye cuts it; the whole frame for older models."""
+        if self.crop is None:
+            return 0, 0, w, h
+        return crop_px(self.crop[eye], w, h)
+
+    def input_to_camera(self, eye, u, v, w, h):
+        """A point in the model's input as displayed (the right eye unmirrored), 0..1 each way with 0 the left or top edge,
+        to camera pixels (continuous: pixel (0, 0)'s centre is (0.5, 0.5))."""
+        x, y, cw, ch = self.crop_rect(eye, w, h)
+        return x + u * cw, y + v * ch
+
+    def camera_to_input(self, eye, x, y, w, h):
+        cx, cy, cw, ch = self.crop_rect(eye, w, h)
+        return (x - cx) / cw, (y - cy) / ch
+
+    def prep(self, gray, eye):
+        """The model's 8-bit input for one camera frame, as the model sees it (the right eye mirrored)."""
+        return prep_eye(gray, eye, self.size, rect=self.crop[eye] if self.crop else None, mirror=self.mirror_right)
+
+
+class Predictor:
+    """Runs model.onnx of the models folder: both eyes in one batch, each made as model_meta.json says, the right eye's
+    yaw negated back, eyes beyond 70 degrees or not finite dropped. The folder is checked every 2 s; a new model.onnx loads
+    in the background and replaces the running one unless it is worse (Predictor.worse) or this app can't run it."""
+    RELOAD_CHECK_S = 2.0
+    # how much worse a held-out error may be (the held-out recordings of the two models may differ)
+    HELD_OUT_MARGIN = 1.1
+
+    def __init__(self, models_dir, log=print, threads=1):
         self.dir = Path(models_dir)
         self.log = log
+        self.threads = max(1, int(threads))
+        self._run_lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self.sess = None
-        self.size = 112
-        self.scale = 20.0
-        self.mtime = None
         self.meta = {}
-        self._last_check = 0.0
+        self.spec = InputSpec()
+        self.scale = 20.0
+        self.gaze_err = NAN
+        self.held_out = False
+        self.pupil_index = -1
+        self.mtime = None
+        self.loads = 0
+        self.last_error = None
+        self._input_name = "input"
+        self._last_check = float("-inf")
+        self._pending = None
         self.reload(force=True)
 
     @property
     def ready(self):
         return self.sess is not None
 
-    def reload(self, force=False):
-        now = time.perf_counter()
-        if not force and now - self._last_check < 2.0:
+    @property
+    def size(self):
+        return self.spec.size
+
+    @property
+    def has_pupil_output(self):
+        return self.sess is not None and self.pupil_index >= 0
+
+    @staticmethod
+    def worse(new_err, new_held_out, old_err, old_held_out):
+        """The worse-model guard. Both errors held out (both facet-eye v3): a new one over HELD_OUT_MARGIN times the
+        running one's is worse. Otherwise one above 3 degrees and 1.5 times the running one's. Unknown errors never block."""
+        if not (old_err > 0 and new_err > 0):
             return False
-        self._last_check = now
-        p = self.dir / "model.onnx"
-        if not p.exists():
-            return False
-        m = p.stat().st_mtime
-        if m == self.mtime:
-            return False
+        if new_held_out and old_held_out:
+            return new_err > Predictor.HELD_OUT_MARGIN * old_err
+        return new_err > 3.0 and new_err > 1.5 * old_err
+
+    def _say(self, text):
+        self.last_error = text
         try:
-            import onnxruntime as ort
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
-            meta_p = self.dir / "model_meta.json"
-            meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
-        except Exception as exc:  # file may be mid-write; try again shortly
-            self.log(f"Couldn't load the model yet ({exc}).")
-            return False
-        new_err = (meta.get("metrics") or {}).get("gaze_err_deg")
-        old_err = (self.meta.get("metrics") or {}).get("gaze_err_deg") if self.sess is not None else None
-        if old_err and new_err and new_err > 3.0 and new_err > 1.5 * old_err:
-            # safety net: never switch to a model that is clearly worse than the one running
-            self.mtime = m
-            self.log(f"Ignored a new model that is worse (gaze error {new_err:.1f}° vs {old_err:.1f}°).")
-            return False
-        self.sess, self.meta, self.mtime = sess, meta, m
-        self.size = int(meta.get("input_size", 112))
-        self.scale = float(meta.get("gaze_scale_deg", 20.0))
-        err = (meta.get("metrics") or {}).get("gaze_err_deg")
-        self.log("Loaded eye model" + (f" (gaze error {err:.2f}°)" if err else "") + ".")
-        return True
+            self.log(text)
+        except Exception:
+            pass
+
+    def reload(self, force=False):
+        """Loads model.onnx when its modification time changed. Without force it only looks every 2 s. True when a new
+        model now runs."""
+        with self._load_lock:
+            now = time.perf_counter()
+            if not force and now - self._last_check < self.RELOAD_CHECK_S:
+                return False
+            self._last_check = now
+            p = self.dir / "model.onnx"
+            try:
+                mtime = p.stat().st_mtime_ns
+            except OSError:
+                return False
+            if mtime == self.mtime:
+                return False
+            try:
+                data = p.read_bytes()
+                meta_p = self.dir / "model_meta.json"
+                meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                spec, refusal = InputSpec.from_meta(meta)
+                sess = self._open(data) if spec is not None else None
+            except Exception as exc:  # file may be mid-write: try again shortly
+                self._say(f"Couldn't load the model yet ({exc}).")
+                return False
+            if spec is None:
+                self.mtime = mtime          # not retried until the file changes
+                self._say(refusal)
+                return False
+            m = meta.get("metrics")
+            new_err = m.get("gaze_err_deg") if isinstance(m, dict) else None
+            new_err = float(new_err) if isinstance(new_err, (int, float)) and not isinstance(new_err, bool) else NAN
+            if self.sess is not None and self.worse(new_err, spec.facet_model, self.gaze_err, self.held_out):
+                self.mtime = mtime
+                held = "held-out " if spec.facet_model and self.held_out else ""
+                self._say(f"Ignored a new model that is worse ({held}gaze error {new_err:.1f}° vs {self.gaze_err:.1f}°).")
+                return False
+            names = [o.name for o in sess.get_outputs()]
+            g = meta.get("gaze_scale_deg")
+            with self._run_lock:
+                self.sess, self.meta, self.spec, self.mtime = sess, meta, spec, mtime
+                self.scale = float(g) if isinstance(g, (int, float)) and not isinstance(g, bool) else 20.0
+                self.gaze_err, self.held_out = new_err, spec.facet_model
+                self.pupil_index = names.index("pupil") if "pupil" in names else -1
+                self._input_name = sess.get_inputs()[0].name
+                self.loads += 1
+            self.last_error = None
+            try:
+                self.log("Loaded eye model" + (f" (gaze error {new_err:.2f}°)" if new_err > 0 else "") + ".")
+            except Exception:
+                pass
+            return True
+
+    def _open(self, data):
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = self.threads
+        opts.inter_op_num_threads = 1
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # no busy-waiting between frames: the threads would otherwise spin on cores a VR game needs
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        sess = ort.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+        n = len(sess.get_outputs())
+        if n < 5:
+            raise ValueError(f"model.onnx has {n} outputs; the eye model has at least 5 (gaze, gaze_logvar, openness, squint, wide)")
+        return sess
+
+    def _poll(self):
+        """Checks the folder in the background (never stalls tracking while a new model loads)."""
+        p = self._pending
+        if p is not None and p.is_alive():
+            return
+        if time.perf_counter() - self._last_check < self.RELOAD_CHECK_S:
+            return
+        self._pending = threading.Thread(target=self.reload, daemon=True)
+        self._pending.start()
+
+    def prep(self, gray, eye):
+        """What the running model sees of one camera frame (8-bit, size x size, the right eye mirrored)."""
+        return self.spec.prep(gray, eye)
+
+    def input_to_camera(self, eye, u, v, frame_w, frame_h):
+        """A point in the model's input as displayed (e.g. the pupil output's u, v) to camera pixels (x, y)."""
+        return self.spec.input_to_camera(eye, u, v, frame_w, frame_h)
 
     def predict(self, grays):
-        """grays: {'left': img or None, 'right': img or None} -> {eye: dict}"""
+        """grays: {'left': img or None, 'right': img or None} -> {eye: dict}; an eye not seen is absent."""
+        self._poll()
         eyes = [e for e in EYES if grays.get(e) is not None]
-        if not eyes or self.sess is None:
+        if not eyes:
             return {}
-        u8 = np.stack([prep_u8(grays[e], e, self.size) for e in eyes])
-        x = to_input(u8, [0.0 if e == "left" else 1.0 for e in eyes])
-        res = self.sess.run(None, {"input": x})
+        with self._run_lock:
+            sess, spec, scale, pidx = self.sess, self.spec, self.scale, self.pupil_index
+            if sess is None:
+                return {}
+            u8 = np.stack([spec.prep(grays[e], e) for e in eyes])
+            x = to_input(u8, [0.0 if e == "left" else 1.0 for e in eyes])
+            res = sess.run(None, {self._input_name: x})
         gaze, logvar, op, sq, wd = res[:5]
-        bu = res[5] if len(res) > 5 else np.zeros_like(op)
-        bd = res[6] if len(res) > 6 else np.zeros_like(op)
+        bu = res[5] if len(res) > 5 else None
+        bd = res[6] if len(res) > 6 else None
+        pu = res[pidx] if 0 <= pidx < len(res) else None
         out = {}
         for i, e in enumerate(eyes):
-            yaw, pitch = float(gaze[i, 0]) * self.scale, float(gaze[i, 1]) * self.scale
-            if not (np.isfinite(yaw) and np.isfinite(pitch)) or abs(yaw) > 70 or abs(pitch) > 70:
-                continue   # nonsense output (e.g. no eye in view): treat this eye as not seen
+            yaw, pitch = float(gaze[i, 0]) * scale, float(gaze[i, 1]) * scale
+            if not (math.isfinite(yaw) and math.isfinite(pitch)) or abs(yaw) > 70 or abs(pitch) > 70:
+                continue   # nonsense output (e.g. no eye in view): this eye is not seen
             if e == "right":
                 yaw = -yaw
-            out[e] = {"yaw": yaw, "pitch": pitch, "logvar": float(np.mean(logvar[i])),
-                      "open": float(op[i, 0]), "squint": float(sq[i, 0]), "wide": float(wd[i, 0]),
-                      "brow_up": float(bu[i, 0]), "brow_down": float(bd[i, 0])}
+            d = {"yaw": yaw, "pitch": pitch, "logvar": float(logvar[i, 0] + logvar[i, 1]) / 2.0,
+                 "open": float(op[i, 0]), "squint": float(sq[i, 0]), "wide": float(wd[i, 0]),
+                 "brow_up": float(bu[i, 0]) if bu is not None else 0.0,
+                 "brow_down": float(bd[i, 0]) if bd is not None else 0.0, "pupil": None}
+            if pu is not None and pu.shape[0] > i and pu.size >= (i + 1) * 3:
+                u, v, logit = (float(a) for a in pu[i, :3])
+                if math.isfinite(u) and math.isfinite(v) and not math.isnan(logit):
+                    if e == "right" and spec.mirror_right:
+                        u = 1.0 - u
+                    d["pupil"] = (u, v, 1.0 / (1.0 + math.exp(-_clip(logit, -60.0, 60.0))))
+            out[e] = d
         return out
 
 
-# --------------------------------------------------------------------------- calibration
-class Calibration:
-    """Per-eye affine gaze correction + eyelid range, refreshed by the quick calibration."""
-
-    def __init__(self, path):
-        self.path = Path(path)
-        self.data = {e: {"A": [[1, 0, 0], [0, 1, 0]], "open_ref": 1.0, "closed_ref": 0.0} for e in EYES}
-        if self.path.exists():
-            try:
-                self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                pass
-
-    def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
-
-    def gaze(self, eye, yaw, pitch):
-        A = self.data[eye]["A"]
-        return (A[0][0] * yaw + A[0][1] * pitch + A[0][2], A[1][0] * yaw + A[1][1] * pitch + A[1][2])
-
-    def openness(self, eye, o):
-        d = self.data[eye]
-        lo, hi = d.get("closed_ref", 0.0), d.get("open_ref", 1.0)
-        if hi - lo < 0.2:
-            return o
-        return (o - lo) / (hi - lo)
-
-    @staticmethod
-    def fit(pred, true):
-        """pred/true: [(yaw,pitch)] -> 2x3 affine. 1 point = offset only, 2 = offset+scale, 3+ = full."""
-        P, T = np.asarray(pred, float), np.asarray(true, float)
-        if len(P) == 0:
-            return [[1, 0, 0], [0, 1, 0]]
-        if len(P) < 3:
-            off = (T - P).mean(0)
-            return [[1, 0, float(off[0])], [0, 1, float(off[1])]]
-        X = np.hstack([P, np.ones((len(P), 1))])
-        A, *_ = np.linalg.lstsq(X, T, rcond=None)
-        A = A.T
-        # keep it sane: no flips / huge stretches from a bad calibration
-        for r in range(2):
-            A[r, r] = float(np.clip(A[r, r], 0.6, 1.6))
-            A[r, 1 - r] = float(np.clip(A[r, 1 - r], -0.3, 0.3))
-        return A.tolist()
-
-
 # --------------------------------------------------------------------------- post-processing
+class GateCounters:
+    """Frames rejected or held by each rule of the outlier gate."""
+    __slots__ = ("confidence", "disagreement", "jump_held", "hold_expired", "lid_dip", "wink_guard")
+
+    def __init__(self):
+        for k in self.__slots__:
+            setattr(self, k, 0)
+
+    def as_dict(self):
+        return {k: getattr(self, k) for k in self.__slots__}
+
+
+def certainty(logvar, gate_logvar_abs=-2.5):
+    """The model's certainty about an eye's gaze, 0..1, from its log-variance: 1 at -6 falling linearly to 0 at
+    gate_logvar_abs (where the gate drops the eye)."""
+    return _clip((gate_logvar_abs - logvar) / max(0.5, gate_logvar_abs + 6.0), 0.0, 1.0)
+
+
+def _conf(logvar):
+    return math.exp(-0.5 * max(-6.0, min(6.0, logvar)))
+
+
 class PostProcessor:
+    """eye_mode "independent" (default): each eye on its own. "fused": one fused gaze plus vergence, eyelids pulled
+    together. Both with the outlier gate when outlier_gate is on. The mode and the gate are read once, at construction;
+    everything else (offsets, filter settings, gains) from the live config dict as it is now.
+
+    Call: post(p, t, cal=None) with p = {eye: calibrated prediction (EyeCalibration.apply)}, an absent eye missing or
+    None; cal: the calibration that made it (the user's wink and blink measurements). Returns the output dict.
+    """
+    MEDIAN_WINDOW, MEDIAN_MIN_SAMPLES = 61, 15
+    CLEARLY_WORSE = 0.5          # gate rule 2 (independent): under this fraction of the other eye's weight
+    PAIR_HOLD_MAX_S, PAIR_OPEN_BELOW, PAIR_CLOSE_BELOW = 0.5, 0.65, 0.4
+    LID_DROP_DEFAULT = 0.3
+    _FUSED = 2                   # jump-hold slot of the fused gaze (0 left, 1 right)
+
     def __init__(self, lc):
         self.lc = lc
-        self.f = {k: OneEuro(lc["gaze_min_cutoff"], lc["gaze_beta"])
-                  for k in ("yaw", "pitch", "l_yaw", "l_pitch", "r_yaw", "r_pitch")}
-        self.fv = OneEuro(0.5, 0.0)
-        self.fl = {k: OneEuro(lc["lid_min_cutoff"], lc["lid_beta"])
-                   for k in ("squint_l", "squint_r", "wide_l", "wide_r",
-                             "brow_up_l", "brow_up_r", "brow_down_l", "brow_down_r")}
-        for k in ("open_l", "open_r"):
-            self.fl[k] = LidFilter(lc["lid_min_cutoff"], lc["lid_beta"], close_below=lc["blink_close_below"])
-        self.held = (0.0, 0.0)
+        g = self._g
+        self.gate = bool(g("outlier_gate"))
+        self.independent = str(g("eye_mode")).lower() != "fused"
+        gc, gb, lc_, lb = g("gaze_min_cutoff"), g("gaze_beta"), g("lid_min_cutoff"), g("lid_beta")
+        self.f_yaw, self.f_pitch, self.f_verg = OneEuro(gc, gb), OneEuro(gc, gb), OneEuro(0.5, 0.0)
+        self.f_eye_yaw = [OneEuro(gc, gb), OneEuro(gc, gb)]
+        self.f_eye_pitch = [OneEuro(gc, gb), OneEuro(gc, gb)]
+        self.f_squint = [OneEuro(lc_, lb), OneEuro(lc_, lb)]
+        self.f_wide = [OneEuro(lc_, lb), OneEuro(lc_, lb)]
+        self.f_brow_up = [OneEuro(lc_, lb), OneEuro(lc_, lb)]
+        self.f_brow_down = [OneEuro(lc_, lb), OneEuro(lc_, lb)]
+        cb = g("blink_close_below")
+        self.lid = [LidFilter(lc_, lb, close_below=cb), LidFilter(lc_, lb, close_below=cb)]
+        if self.gate:
+            for f in self.lid:
+                f.confirm_frames = max(1, int(g("lid_confirm_frames")))
         self.vergence = 0.0
-        self.wink_frames = {"left": 0, "right": 0}
+        self.wink_frames = 0
+        self.counters = GateCounters()
+        self._logvars = ([], [])
+        self._last_good_t = NAN
+        # gate rule 3 per slot; held is also the gaze held while no eye gives one
+        self._pending = [False] * 3
+        self._has_held = [False] * 3
+        self._held = [(0.0, 0.0)] * 3
+        self._pend = [(0.0, 0.0)] * 3
+        self._confirms = [0] * 3
+        self._held_frames = [0] * 3
+        # independent mode, per eye
+        self._in = [(0.0, 0.0), (0.0, 0.0)]          # what went into the eye's gaze filter last
+        self._off = [(0.0, 0.0), (0.0, 0.0)]         # this eye minus the other, last seen both valid
+        self._from = [(0.0, 0.0), (0.0, 0.0)]        # the borrowed or held gaze when the eye came back
+        self._return_t = [float("-inf")] * 2
+        self._lost = [False, False]
+        self._guard = [False, False]
+        self._guard_level = [0.0, 0.0]
+        self._last_t = None
 
-    def __call__(self, p, t):
-        """p: {eye: calibrated prediction} -> output dict (degrees and 0..1 values)."""
-        lc = self.lc
-        closed_below = lc["blink_close_below"]
-        o = {e: float(np.clip(p[e]["open"], 0, 1.2)) if e in p else None for e in EYES}
-        # eyelids: pull both together unless one is clearly shut and the other clearly open (wink)
-        if o["left"] is not None and o["right"] is not None:
-            diff = abs(o["left"] - o["right"])
-            wink = lc["wink_enabled"] and diff > 0.45 and min(o.values()) < closed_below
-            for e in EYES:
-                self.wink_frames[e] = self.wink_frames[e] + 1 if wink else 0
-            if not (wink and self.wink_frames["left"] > 6):  # ~50 ms of agreement before trusting a wink
-                # weight each eye by how sure the model is about it: when you look to the side, one
-                # eye turns away from its camera and its eyelid reading gets worse, so it should
-                # follow the eye the camera sees well
-                c = {e: math.exp(-0.5 * max(-6.0, min(6.0, p[e]["logvar"]))) for e in EYES}
-                m = (c["left"] * o["left"] + c["right"] * o["right"]) / max(c["left"] + c["right"], 1e-6)
-                side = min(1.0, abs(0.5 * (p["left"]["yaw"] + p["right"]["yaw"])) / 25.0)
-                k = lc["lid_link"] + (1.0 - lc["lid_link"]) * lc.get("side_link_boost", 0.8) * side
-                o = {e: o[e] + k * (m - o[e]) for e in EYES}
-        for e in EYES:
-            if o[e] is None:
-                o[e] = 1.0
+    def _g(self, k):
+        v = self.lc.get(k)
+        return _LIVE[k] if v is None else v
 
-        # gaze confidence per eye
-        w = {}
-        for e in EYES:
-            if e not in p:
-                w[e] = 0.0
+    def reset_gaze(self):
+        """After a calibration: the gaze filters start afresh."""
+        self.f_yaw.reset()
+        self.f_pitch.reset()
+        for e in range(2):
+            self.f_eye_yaw[e].reset()
+            self.f_eye_pitch[e].reset()
+            self._return_t[e] = float("-inf")
+            self._lost[e] = False
+        for k in range(3):
+            self._pending[k] = False
+            self._held_frames[k] = 0
+            self._has_held[k] = False
+
+    def _unsure(self, e, logvar):
+        """Gate rule 1 for one present eye: whether its gaze is too uncertain. Its log-variance then joins the window."""
+        win = self._logvars[e]
+        bad = logvar > self._g("gate_logvar_abs") or (
+            len(win) >= self.MEDIAN_MIN_SAMPLES and logvar > float(np.median(win)) + self._g("gate_logvar_rel"))
+        win.append(logvar)
+        if len(win) > self.MEDIAN_WINDOW:
+            del win[0]
+        return bad
+
+    def _jump_hold(self, k, yaw, pitch):
+        """Gate rule 3 for one slot: a gaze more than jump_deg from the last accepted one is held until the next frame(s)
+        land within jump_confirm_deg of it (a saccade confirms itself, a glitch does not), never longer than
+        jump_max_held_frames."""
+        hy, hp = self._held[k]
+        if not self._has_held[k] or math.hypot(yaw - hy, pitch - hp) <= self._g("jump_deg"):
+            self._pending[k] = False
+            self._held_frames[k] = 0
+            return False
+        py, pp = self._pend[k]
+        if self._pending[k] and math.hypot(yaw - py, pitch - pp) <= self._g("jump_confirm_deg"):
+            self._confirms[k] += 1
+        else:
+            self._pending[k] = True
+            self._confirms[k] = 0
+        self._pend[k] = (yaw, pitch)
+        self._held_frames[k] += 1
+        if self._confirms[k] >= self._g("jump_confirm_frames") or self._held_frames[k] > self._g("jump_max_held_frames"):
+            self._pending[k] = False
+            self._held_frames[k] = 0
+            return False
+        return True
+
+    def __call__(self, p, t, cal=None):
+        P = [p.get("left"), p.get("right")]
+        if self.independent:
+            return self._independent(P, t, cal)
+        return self._fused(P, t)
+
+    def _brows(self, e, bu, bd, avg_bu, avg_bd, t):
+        link, gain = self._g("brow_link"), self._g("brow_gain")
+        bu = _clip((bu + link * (avg_bu - bu)) * gain, 0.0, 1.0)
+        bd = _clip((bd + link * (avg_bd - bd)) * gain, 0.0, 1.0)
+        if bu > bd:
+            bd = 0.0
+        else:
+            bu = 0.0
+        return _clip(self.f_brow_up[e](bu, t), 0.0, 1.0), _clip(self.f_brow_down[e](bd, t), 0.0, 1.0)
+
+    # ------------------------------------------------------------------ independent
+    def _independent(self, P, t, cal):
+        g = self._g
+        gate = self.gate
+        cb = g("blink_close_below")
+        gabs = g("gate_logvar_abs")
+        dt = 0.0 if self._last_t is None else max(0.0, t - self._last_t)
+        self._last_t = t
+        pres = [P[0] is not None, P[1] is not None]
+        opn, lid_f, w, cert = [1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
+        for e in range(2):
+            if pres[e]:
+                opn[e] = _clip(P[e]["open"], 0.0, 1.2)
+            lid_f[e] = _clip((opn[e] - cb) / 0.3, 0.0, 1.0)
+            if pres[e]:
+                w[e] = _conf(P[e]["logvar"]) * lid_f[e]
+                cert[e] = certainty(P[e]["logvar"], gabs)
+        if gate:
+            for e in range(2):
+                if pres[e] and self._unsure(e, P[e]["logvar"]):
+                    if w[e] > 0:
+                        self.counters.confidence += 1
+                    w[e] = 0.0
+            # rule 2: converging and crossing are real; only eyes pointing apart (or split vertically) are not, and then
+            # only a clearly less confident eye is dropped
+            if w[0] > 0 and w[1] > 0 and (P[1]["yaw"] - P[0]["yaw"] > g("max_divergence_deg")
+                                          or abs(P[0]["pitch"] - P[1]["pitch"]) > g("max_pitch_diff_deg")):
+                if w[0] < self.CLEARLY_WORSE * w[1]:
+                    w[0] = 0.0
+                    self.counters.disagreement += 1
+                elif w[1] < self.CLEARLY_WORSE * w[0]:
+                    w[1] = 0.0
+                    self.counters.disagreement += 1
+
+        # each eye's own gaze, with gate rule 3 per eye
+        valid = [w[0] > 1e-6, w[1] > 1e-6]
+        own = [(0.0, 0.0), (0.0, 0.0)]
+        any_ = held_any = False
+        for e in range(2):
+            if not valid[e]:
                 continue
-            conf = math.exp(-0.5 * max(-6.0, min(6.0, p[e]["logvar"])))
-            lid = float(np.clip((o[e] - closed_below) / 0.3, 0, 1))
-            w[e] = conf * lid
-        tot = w["left"] + w["right"]
-        if tot > 1e-6:
-            if lc["fuse_eyes"]:
-                yaw = (w["left"] * p.get("left", {}).get("yaw", 0) + w["right"] * p.get("right", {}).get("yaw", 0)) / tot
-                pitch = (w["left"] * p.get("left", {}).get("pitch", 0) + w["right"] * p.get("right", {}).get("pitch", 0)) / tot
-                if w["left"] > 0.2 * tot and w["right"] > 0.2 * tot:
-                    # left eye turns right (+) and right eye turns left when converging
-                    v = float(np.clip(p["left"]["yaw"] - p["right"]["yaw"], -1.0, 8.0))
-                    self.vergence = self.fv(v, t)
+            y, pi = P[e]["yaw"], P[e]["pitch"]
+            if gate and self._jump_hold(e, y, pi):
+                y, pi = self._held[e]
+                held_any = True
             else:
-                best = max(EYES, key=lambda e: w[e])
-                yaw, pitch = p[best]["yaw"], p[best]["pitch"]
-            self.held = (yaw, pitch)
-        else:
-            yaw, pitch = self.held  # both eyes closed: hold where you were looking
-        yaw_f, pitch_f = self.f["yaw"](yaw, t), self.f["pitch"](pitch, t)
-        # personal offsets (Live tab sliders): e.g. avatar eyes look a little too high
-        yaw_f += lc.get("yaw_offset_deg", 0.0)
-        pitch_f += lc.get("pitch_offset_deg", 0.0)
-        if lc["fuse_eyes"]:
-            gl = (yaw_f + self.vergence / 2, pitch_f)
-            gr = (yaw_f - self.vergence / 2, pitch_f)
-        else:
-            gl = gr = (yaw_f, pitch_f)
+                self._held[e] = (y, pi)
+                self._has_held[e] = True
+            own[e] = (y, pi)
+            any_ = True
+        if gate and any_:
+            self._last_good_t = t
+        if held_any:
+            self.counters.jump_held += 1
+        if valid[0] and valid[1]:
+            dy, dp = own[0][0] - own[1][0], own[0][1] - own[1][1]
+            self._off = [(dy, dp), (-dy, -dp)]
+        elif dt > 0:
+            decay = g("borrow_offset_decay_s")
+            k = math.exp(-dt / decay) if decay > 0 else 0.0
+            self._off = [(a * k, b * k) for a, b in self._off]
 
-        out = {"left_yaw": gl[0], "left_pitch": gl[1], "right_yaw": gr[0], "right_pitch": gr[1],
-               "vergence": self.vergence, "conf_l": w["left"], "conf_r": w["right"]}
-        # squint / wide are almost always done with both eyes: blend each eye toward the
-        # confidence-weighted average, so an eye the camera sees badly (looking far to the
-        # side) follows the good one instead of doing its own thing
-        conf = {e: (w[e] + 0.05) for e in EYES}
-        avg = {}
-        for k in ("squint", "wide", "brow_up", "brow_down"):
-            num = sum(conf[e] * p[e].get(k, 0.0) for e in EYES if e in p)
-            den = sum(conf[e] for e in EYES if e in p)
-            avg[k] = num / den if den > 0 else 0.0
-        link = lc.get("expression_link", 0.75)
-        if "left" in p and "right" in p:
-            side = min(1.0, abs(0.5 * (p["left"]["yaw"] + p["right"]["yaw"])) / 25.0)
-            link = link + (1.0 - link) * lc.get("side_link_boost", 0.8) * side
-        for e, s in (("left", "l"), ("right", "r")):
-            sq_raw = p.get(e, {}).get("squint", 0)
-            wd_raw = p.get(e, {}).get("wide", 0)
-            sq_raw += link * (avg["squint"] - sq_raw)
-            wd_raw += link * (avg["wide"] - wd_raw)
-            sq = float(np.clip(sq_raw * lc["squint_gain"], 0, 1))
-            wd = float(np.clip(wd_raw * lc["wide_gain"], 0, 1))
+        blend_s = g("borrow_blend_ms") / 1000.0
+        yo, po = g("yaw_offset_deg"), g("pitch_offset_deg")
+        sent, borrow = [(0.0, 0.0), (0.0, 0.0)], [False, False]
+        for e in range(2):
+            other = 1 - e
+            if valid[e]:
+                if self._lost[e]:
+                    self._lost[e] = False
+                    self._return_t[e] = t
+                    self._from[e] = self._in[e]
+                y, pi = own[e]
+                if blend_s > 0 and t - self._return_t[e] < blend_s:
+                    k = (t - self._return_t[e]) / blend_s
+                    fy, fp = self._from[e]
+                    y, pi = fy + k * (y - fy), fp + k * (pi - fp)
+            else:
+                self._lost[e] = True
+                if valid[other]:
+                    y, pi = own[other][0] + self._off[e][0], own[other][1] + self._off[e][1]
+                    borrow[e] = True
+                else:
+                    y, pi = self._in[e]   # no eye sees: hold where this eye was looking
+            self._in[e] = (y, pi)
+            sent[e] = (self.f_eye_yaw[e](y, t) + yo, self.f_eye_pitch[e](pi, t) + po)
+        gaze_valid = True
+        if gate and not (t - self._last_good_t <= g("hold_ms") / 1000.0):
+            gaze_valid = False
+            self.counters.hold_expired += 1
+        (yaw_l, pitch_l), (yaw_r, pitch_r) = sent
+        self.vergence = yaw_l - yaw_r
+        c_l = cert[0] * lid_f[0] if valid[0] else 0.0
+        c_r = cert[1] * lid_f[1] if valid[1] else 0.0
+        cs = c_l + c_r
+        if cs > 1e-6:
+            comb = ((c_l * yaw_l + c_r * yaw_r) / cs, (c_l * pitch_l + c_r * pitch_r) / cs)
+        else:
+            comb = ((yaw_l + yaw_r) / 2, (pitch_l + pitch_r) / 2)
+        out = {"left_yaw": yaw_l, "left_pitch": pitch_l, "right_yaw": yaw_r, "right_pitch": pitch_r,
+               "vergence": self.vergence, "combined_yaw": comb[0], "combined_pitch": comb[1],
+               "conf_l": c_l, "conf_r": c_r, "weight_l": w[0], "weight_r": w[1],
+               "present_l": pres[0], "present_r": pres[1], "borrow_l": borrow[0], "borrow_r": borrow[1],
+               "gaze_valid": gaze_valid}
+
+        # eyelids: each on its own; both eyes starting to close within the pairing window latch and reopen together
+        pair_s = (cal.blink_pair_ms if cal is not None and not _isnan(cal.blink_pair_ms) else g("blink_pair_ms")) / 1000.0
+        wink_above = cal.wink_open_above if cal is not None else WINK_OPEN_ABOVE_DEFAULT
+        lid = self.lid
+        lid_in = list(opn)
+        for e in range(2):
+            d = cal.eyes[e] if cal is not None else None
+            lid[e].close_below = d.blink_close_below if d is not None and not _isnan(d.blink_close_below) else cb
+            lid[e].drop = d.blink_drop if d is not None and not _isnan(d.blink_drop) else self.LID_DROP_DEFAULT
+        for e in range(2):
+            other = 1 - e
+            other_shut = pres[other] and (lid[other].in_blink or lid[other].blink_condition(opn[other], t))
+            floor = cal.wink_floor(e, _clip(1 - opn[other], 0.0, 1.0)) if cal is not None and pres[e] and other_shut else NAN
+            if _isnan(floor):
+                self._guard[e] = False
+                continue
+            if not self._guard[e] and not lid[e].in_blink and opn[e] >= wink_above:
+                self._guard[e] = True
+                self._guard_level[e] = min(1.0, opn[e])
+            if not self._guard[e]:
+                continue
+            if opn[e] >= floor:
+                lid_in[e] = max(opn[e], self._guard_level[e])
+                self.counters.wink_guard += 1
+            else:
+                self._guard[e] = False   # closed beyond its wink dip: its own reading again (a blink of both eyes)
+        cond_l = pres[0] and lid[0].blink_condition(lid_in[0], t)
+        cond_r = pres[1] and lid[1].blink_condition(lid_in[1], t)
+        was_l, was_r = lid[0].in_blink, lid[1].in_blink
+        agree_l = (cond_l and cond_r) or (was_r and t - lid[1].blink_start <= pair_s)
+        agree_r = (cond_l and cond_r) or (was_l and t - lid[0].blink_start <= pair_s)
+        paired = (was_l and was_r and abs(lid[0].blink_start - lid[1].blink_start) <= pair_s
+                  and t - min(lid[0].blink_start, lid[1].blink_start) <= self.PAIR_HOLD_MAX_S)
+        open_l = _clip(lid[0](lid_in[0], t, agree_l, paired and lid_in[0] < self.PAIR_OPEN_BELOW and lid_in[1] <= 0.5), 0.0, 1.0)
+        open_r = _clip(lid[1](lid_in[1], t, agree_r, paired and lid_in[1] < self.PAIR_OPEN_BELOW and lid_in[0] <= 0.5), 0.0, 1.0)
+        # a slow blink: one eye latched, the other closing too (its own reading under PAIR_CLOSE_BELOW) is shown shut with it
+        if lid[0].in_blink and not lid[1].in_blink and pres[1] and lid_in[1] < self.PAIR_CLOSE_BELOW \
+                and t - lid[0].blink_start <= self.PAIR_HOLD_MAX_S:
+            open_r = 0.0
+        if lid[1].in_blink and not lid[0].in_blink and pres[0] and lid_in[0] < self.PAIR_CLOSE_BELOW \
+                and t - lid[1].blink_start <= self.PAIR_HOLD_MAX_S:
+            open_l = 0.0
+        if gate:
+            if cond_l and not was_l and not lid[0].in_blink:
+                self.counters.lid_dip += 1
+            if cond_r and not was_r and not lid[1].in_blink:
+                self.counters.lid_dip += 1
+        out["open_l"], out["open_r"] = open_l, open_r
+
+        # squint / wide: each eye's own; brows blended by brow_link (brow_gain 0 by default: not sent)
+        conf_l, conf_r = w[0] + 0.05, w[1] + 0.05
+        den = (conf_l if pres[0] else 0.0) + (conf_r if pres[1] else 0.0)
+
+        def avg(k):
+            if den <= 0:
+                return 0.0
+            return ((conf_l * P[0].get(k, 0.0) if pres[0] else 0.0) + (conf_r * P[1].get(k, 0.0) if pres[1] else 0.0)) / den
+        avg_bu, avg_bd = avg("brow_up"), avg("brow_down")
+        sg, wg = g("squint_gain"), g("wide_gain")
+        for e, s in ((0, "l"), (1, "r")):
+            x = P[e]
+            sq = _clip(x.get("squint", 0.0) * sg, 0.0, 1.0) if x is not None else 0.0
+            wd = _clip(x.get("wide", 0.0) * wg, 0.0, 1.0) if x is not None else 0.0
             if sq > wd:
                 wd = 0.0
             else:
                 sq = 0.0
-            if o[e] < 0.7:
+            if opn[e] < 0.7:
                 wd = 0.0
-            out[f"open_{s}"] = float(np.clip(self.fl[f"open_{s}"](o[e], t), 0, 1))
-            if e == "right":
-                # blinks are almost always both eyes: if one eye snapped shut and the other is also
-                # dropping, close both (stops one eye "blinking more" than the other)
-                fl_l, fl_r = self.fl["open_l"], self.fl["open_r"]
-                for a_, b_, sa, sb in ((fl_l, fl_r, "l", "r"), (fl_r, fl_l, "r", "l")):
-                    if a_.in_blink and not b_.in_blink and b_.hist:
-                        drop = max(v for _, v in b_.hist) - b_.hist[-1][1]
-                        if drop >= 0.12 or b_.hist[-1][1] < 0.7:
-                            out[f"open_{sb}"] = 0.0
-            out[f"squint_{s}"] = float(np.clip(self.fl[f"squint_{s}"](sq, t), 0, 1))
-            out[f"wide_{s}"] = float(np.clip(self.fl[f"wide_{s}"](wd, t), 0, 1))
-            blink = lc.get("brow_link", 0.6)
-            bu = p.get(e, {}).get("brow_up", 0.0)
-            bd = p.get(e, {}).get("brow_down", 0.0)
-            bu = float(np.clip((bu + blink * (avg["brow_up"] - bu)) * lc.get("brow_gain", 1.0), 0, 1))
-            bd = float(np.clip((bd + blink * (avg["brow_down"] - bd)) * lc.get("brow_gain", 1.0), 0, 1))
-            if bu > bd:
-                bd = 0.0
+            out["squint_" + s] = _clip(self.f_squint[e](sq, t), 0.0, 1.0)
+            out["wide_" + s] = _clip(self.f_wide[e](wd, t), 0.0, 1.0)
+            out["brow_up_" + s], out["brow_down_" + s] = self._brows(
+                e, x.get("brow_up", 0.0) if x is not None else 0.0, x.get("brow_down", 0.0) if x is not None else 0.0,
+                avg_bu, avg_bd, t)
+        return out
+
+    # ------------------------------------------------------------------ fused
+    def _fused(self, P, t):
+        g = self._g
+        gate = self.gate
+        cb = g("blink_close_below")
+        L, R = P
+        pl, pr = L is not None, R is not None
+        o_l = _clip(L["open"], 0.0, 1.2) if pl else 1.0
+        o_r = _clip(R["open"], 0.0, 1.2) if pr else 1.0
+        own_l, own_r = o_l, o_r   # each eye's own reading, before the linking below
+        # eyelids: pulled together unless one is clearly shut and the other clearly open (a wink)
+        if pl and pr:
+            wink = bool(g("wink_enabled")) and abs(o_l - o_r) > 0.45 and min(o_l, o_r) < cb
+            self.wink_frames = self.wink_frames + 1 if wink else 0
+            if not (wink and self.wink_frames > 6):   # ~50 ms of agreement before trusting a wink
+                c_l, c_r = _conf(L["logvar"]), _conf(R["logvar"])
+                m = (c_l * o_l + c_r * o_r) / max(c_l + c_r, 1e-6)
+                side = min(1.0, abs(0.5 * (L["yaw"] + R["yaw"])) / 25.0)
+                k = g("lid_link") + (1.0 - g("lid_link")) * g("side_link_boost") * side
+                o_l += k * (m - o_l)
+                o_r += k * (m - o_r)
+
+        # gaze confidence per eye
+        w_l = _conf(L["logvar"]) * _clip((o_l - cb) / 0.3, 0.0, 1.0) if pl else 0.0
+        w_r = _conf(R["logvar"]) * _clip((o_r - cb) / 0.3, 0.0, 1.0) if pr else 0.0
+        if gate:
+            if pl and self._unsure(0, L["logvar"]):
+                if w_l > 0:
+                    self.counters.confidence += 1
+                w_l = 0.0
+            if pr and self._unsure(1, R["logvar"]):
+                if w_r > 0:
+                    self.counters.confidence += 1
+                w_r = 0.0
+            if w_l > 0 and w_r > 0 and (abs(L["yaw"] - R["yaw"]) > g("max_vergence_deg")
+                                        or abs(L["pitch"] - R["pitch"]) > g("max_pitch_diff_deg")):
+                self.counters.disagreement += 1
+                if w_l >= w_r:
+                    w_r = 0.0
+                else:
+                    w_l = 0.0
+        tot = w_l + w_r
+        fuse = bool(g("fuse_eyes"))
+        F = self._FUSED
+        if tot > 1e-6:
+            if fuse:
+                yaw = (w_l * (L["yaw"] if pl else 0) + w_r * (R["yaw"] if pr else 0)) / tot
+                pitch = (w_l * (L["pitch"] if pl else 0) + w_r * (R["pitch"] if pr else 0)) / tot
+                if w_l > 0.2 * tot and w_r > 0.2 * tot:
+                    # left eye turns right (+) and right eye turns left when converging
+                    self.vergence = self.f_verg(_clip(L["yaw"] - R["yaw"], -1.0, 8.0), t)
+            elif w_l >= w_r:
+                yaw, pitch = L["yaw"], L["pitch"]
             else:
-                bu = 0.0
-            out[f"brow_up_{s}"] = float(np.clip(self.fl[f"brow_up_{s}"](bu, t), 0, 1))
-            out[f"brow_down_{s}"] = float(np.clip(self.fl[f"brow_down_{s}"](bd, t), 0, 1))
+                yaw, pitch = R["yaw"], R["pitch"]
+            hold = False
+            if gate:
+                self._last_good_t = t
+                hold = self._jump_hold(F, yaw, pitch)
+            if hold:
+                yaw, pitch = self._held[F]
+                self.counters.jump_held += 1
+            else:
+                self._held[F] = (yaw, pitch)
+                self._has_held[F] = True
+        else:
+            yaw, pitch = self._held[F]   # both eyes closed: hold where they were looking
+        yaw_f = self.f_yaw(yaw, t) + g("yaw_offset_deg")
+        pitch_f = self.f_pitch(pitch, t) + g("pitch_offset_deg")
+        gaze_valid = True
+        if gate and not (t - self._last_good_t <= g("hold_ms") / 1000.0):
+            gaze_valid = False
+            self.counters.hold_expired += 1
+        if fuse:
+            ly, ry = yaw_f + self.vergence / 2, yaw_f - self.vergence / 2
+        else:
+            ly = ry = yaw_f
+        gabs = g("gate_logvar_abs")
+        out = {"left_yaw": ly, "left_pitch": pitch_f, "right_yaw": ry, "right_pitch": pitch_f,
+               "vergence": self.vergence, "combined_yaw": yaw_f, "combined_pitch": pitch_f,
+               "conf_l": certainty(L["logvar"], gabs) * _clip((o_l - cb) / 0.3, 0.0, 1.0) if w_l > 0 else 0.0,
+               "conf_r": certainty(R["logvar"], gabs) * _clip((o_r - cb) / 0.3, 0.0, 1.0) if w_r > 0 else 0.0,
+               "weight_l": w_l, "weight_r": w_r, "present_l": pl, "present_r": pr,
+               "borrow_l": False, "borrow_r": False, "gaze_valid": gaze_valid}
+
+        # squint / wide / brows: each eye blended toward the confidence-weighted average
+        conf_l, conf_r = w_l + 0.05, w_r + 0.05
+        den = (conf_l if pl else 0.0) + (conf_r if pr else 0.0)
+
+        def avg(k):
+            if den <= 0:
+                return 0.0
+            return ((conf_l * L.get(k, 0.0) if pl else 0.0) + (conf_r * R.get(k, 0.0) if pr else 0.0)) / den
+        avg_sq, avg_wd, avg_bu, avg_bd = avg("squint"), avg("wide"), avg("brow_up"), avg("brow_down")
+        link = g("expression_link")
+        if pl and pr:
+            side = min(1.0, abs(0.5 * (L["yaw"] + R["yaw"])) / 25.0)
+            link = link + (1.0 - link) * g("side_link_boost") * side
+        lid = self.lid
+        agreed = False
+        cond_l = cond_r = was_l = was_r = False
+        if gate:
+            cond_l, cond_r = lid[0].blink_condition(o_l, t), lid[1].blink_condition(o_r, t)
+            # both eyes agree only on their own readings: the linking itself pulls a one-eye dip into the other eye
+            agreed = pl and pr and lid[0].blink_condition(own_l, t) and lid[1].blink_condition(own_r, t)
+            was_l, was_r = lid[0].in_blink, lid[1].in_blink
+        sg, wg = g("squint_gain"), g("wide_gain")
+        for e, s in ((0, "l"), (1, "r")):
+            x = P[e]
+            sq_raw = x.get("squint", 0.0) if x is not None else 0.0
+            wd_raw = x.get("wide", 0.0) if x is not None else 0.0
+            sq_raw += link * (avg_sq - sq_raw)
+            wd_raw += link * (avg_wd - wd_raw)
+            sq, wd = _clip(sq_raw * sg, 0.0, 1.0), _clip(wd_raw * wg, 0.0, 1.0)
+            if sq > wd:
+                wd = 0.0
+            else:
+                sq = 0.0
+            oe = o_l if e == 0 else o_r
+            if oe < 0.7:
+                wd = 0.0
+            out["open_" + s] = _clip(lid[e](oe, t, agreed), 0.0, 1.0)
+            if e == 1:
+                # blinks are almost always both eyes: one eye snapped shut and the other dropping closes both
+                if gate:
+                    if cond_l and not was_l and not lid[0].in_blink:
+                        self.counters.lid_dip += 1
+                    if cond_r and not was_r and not lid[1].in_blink:
+                        self.counters.lid_dip += 1
+                for a, sb in ((0, "r"), (1, "l")):
+                    fa, fb = lid[a], lid[1 - a]
+                    if fa.in_blink and not fb.in_blink and fb.hist:
+                        drop = fb.hist_max - fb.hist_last
+                        if drop >= 0.12 or fb.hist_last < 0.7:
+                            out["open_" + sb] = 0.0
+            out["squint_" + s] = _clip(self.f_squint[e](sq, t), 0.0, 1.0)
+            out["wide_" + s] = _clip(self.f_wide[e](wd, t), 0.0, 1.0)
+            out["brow_up_" + s], out["brow_down_" + s] = self._brows(
+                e, x.get("brow_up", 0.0) if x is not None else 0.0, x.get("brow_down", 0.0) if x is not None else 0.0,
+                avg_bu, avg_bd, t)
         return out
 
 
+# --------------------------------------------------------------------------- outputs
 def to_dreamair_packet(out, lc):
     """Binary packet for our own VRCFT module (vrcft-module/DreamAirModule.cs)."""
     import struct
@@ -388,6 +923,147 @@ def to_etvr(out, lc):
     }
 
 
+# --------------------------------------------------------------------------- quick calibration
+class QuickCalibration:
+    """About 13 s: five dots (1.8 s each, the median raw gaze after 0.8 s of settling), then the eyes closed (a 520 Hz
+    beep after 1.5 s, 2.5 s collected after 1 s, a 990 Hz beep). Fits each eye's affine (EyeCalibration.fit) against the
+    dot's direction from that eye (the dot's direction from the head, head_angles of its panel position, through
+    facet_eye.data.eye_direction with the IPD), and the eyelid references (EyeCalibration.lid_refs). Fed with raw model
+    output (before calibration) on the tracker thread."""
+    DOT_S, DOT_SETTLE_S, CLOSE_WAIT_S, CLOSE_S, CLOSE_SETTLE_S = 1.8, 0.8, 1.5, 2.5, 1.0
+    MIN_SAMPLES = 5
+
+    def __init__(self, grid_yaw_deg, grid_pitch_deg, ipd_mm, dist_m, cues=None, points=None, head_angles=None):
+        """head_angles(yaw, pitch): a panel target to its direction from the head (overlay Geometry.head_angles);
+        None: the target is that direction already."""
+        gy, gp = grid_yaw_deg * 0.7, grid_pitch_deg * 0.7
+        self.points = list(points) if points else [(0.0, 0.0), (-gy, 0.0), (gy, 0.0), (0.0, gp), (0.0, -gp)]
+        self.ipd_m, self.dist_m, self.cues = ipd_mm / 1000.0, dist_m, cues
+        self.head_angles = head_angles
+        self.start = None
+        self._lock = threading.Lock()
+        self.dots = [([], []) for _ in self.points]
+        self.closed = ([], [])
+        self._last_index = -2
+        self._beep_close = self._beep_end = False
+
+    @property
+    def total_s(self):
+        return len(self.points) * self.DOT_S + self.CLOSE_WAIT_S + self.CLOSE_S
+
+    @property
+    def _close_start(self):
+        return len(self.points) * self.DOT_S
+
+    def _say(self, text):
+        if self.cues is not None:
+            self.cues.say(text)
+
+    def _beep(self, hz, ms):
+        if self.cues is not None:
+            self.cues.beep(hz, ms)
+
+    def begin(self, now):
+        with self._lock:
+            self.start = now
+        self._say("Quick calibration. Look at each dot.")
+
+    def feed(self, raw, now):
+        """One prediction's raw output (LiveTracker listener: raw, t)."""
+        with self._lock:
+            if self.start is None or now < self.start:
+                return
+            t = now - self.start
+            if t < self._close_start:
+                i = min(int(t / self.DOT_S), len(self.points) - 1)
+                if t - i * self.DOT_S <= self.DOT_SETTLE_S:
+                    return
+                for e, name in enumerate(EYES):
+                    if raw.get(name) is not None:
+                        self.dots[i][e].append(raw[name])
+            else:
+                c = t - self._close_start - self.CLOSE_WAIT_S
+                if c <= self.CLOSE_SETTLE_S or c >= self.CLOSE_S:
+                    return
+                for e, name in enumerate(EYES):
+                    if raw.get(name) is not None:
+                        self.closed[e].append(raw[name]["open"])
+
+    def advance(self, now):
+        """What to show at now: {"text", "target", "dot_scale", "index", "done"}; index is the dot (-1 while closing)."""
+        t = now - self.start
+        if t < self._close_start:
+            i = min(int(t / self.DOT_S), len(self.points) - 1)
+            in_dot = t - i * self.DOT_S
+            self._last_index = i
+            return {"text": "Look at the dot.", "target": self.points[i], "index": i, "done": False,
+                    "dot_scale": 1 + 2 * max(0.0, 1 - in_dot / self.DOT_SETTLE_S)}
+        if self._last_index != -1:
+            self._last_index = -1
+            self._say("Close both eyes until the beep.")
+        c = t - self._close_start
+        if c >= self.CLOSE_WAIT_S and not self._beep_close:
+            self._beep_close = True
+            self._beep(520, 120)
+        if c >= self.CLOSE_WAIT_S + self.CLOSE_S:
+            if not self._beep_end:
+                self._beep_end = True
+                self._beep(990, 180)
+                self._say("Done.")
+            return {"text": "", "target": (0.0, 0.0), "index": -1, "done": True, "dot_scale": 1.0}
+        return {"text": "Close both eyes until the beep.", "target": (0.0, 0.0), "index": -1, "done": False, "dot_scale": 1.0}
+
+    def truth(self, i, eye):
+        """Where eye (0 left, 1 right) should look at dot i: the dot's direction from the head, seen from that eye."""
+        y, p = self.points[i]
+        if self.head_angles is not None:
+            y, p = self.head_angles(y, p)
+        return eye_direction(y, p, EYES[eye], self.ipd_m, self.dist_m)
+
+    def fit(self):
+        """(EyeCalibration, summary) from what was collected: per eye the dots with at least MIN_SAMPLES frames. (None,
+        reason) when an eye had no usable dot; the previous calibration then stays."""
+        cal = EyeCalibration()
+        parts = []
+        with self._lock:
+            for e, name in enumerate(EYES):
+                pred, truth, opens = [], [], []
+                for i in range(len(self.points)):
+                    vs = self.dots[i][e]
+                    if len(vs) < self.MIN_SAMPLES:
+                        continue
+                    pred.append((float(np.median([v["yaw"] for v in vs])), float(np.median([v["pitch"] for v in vs]))))
+                    truth.append(self.truth(i, e))
+                    opens += [v["open"] for v in vs]
+                if not pred:
+                    return None, (f"No steady gaze from the {name} eye during the dots, so the calibration is unchanged. "
+                                  "Is the headset on, and are both eye images arriving?")
+                d = cal.eyes[e]
+                d.A = EyeCalibration.fit(pred, truth)
+                d.open_ref, d.closed_ref = EyeCalibration.lid_refs(opens, self.closed[e])
+                err = 0.0
+                for (py, pp), (ty, tp) in zip(pred, truth):
+                    y, p = cal.gaze(e, py, pp)
+                    err += math.hypot(y - ty, p - tp)
+                parts.append(f"{name} {len(pred)} dots, {err / len(pred):.1f}° left over")
+        return cal, "Quick calibration saved (" + "; ".join(parts) + ")."
+
+
+class _Cues:
+    """Voice prompts and beeps for the quick calibration."""
+
+    def __init__(self, voice):
+        self.voice = voice
+
+    def say(self, text):
+        if self.voice is not None:
+            self.voice.say(text)
+
+    def beep(self, hz, ms):
+        from .overlay import beep
+        beep(hz, ms)
+
+
 # --------------------------------------------------------------------------- tracker
 class LiveTracker:
     def __init__(self, cfg, readers, log=print):
@@ -396,8 +1072,10 @@ class LiveTracker:
         self.readers = dict(zip(EYES, readers))
         self.log = log
         models = resolve_path(cfg["model"]["models_dir"])
+        self.models_dir = models
+        self.calibration_path = models / "calibration.json"
         self.predictor = Predictor(models, log)
-        self.calib = Calibration(models / "calibration.json")
+        self._cal = EyeCalibration.load(self.calibration_path)
         self.post = PostProcessor(self.lc)
         from .pupil import PupilMeter
         self.pupils = {e: PupilMeter() for e in EYES}
@@ -410,20 +1088,49 @@ class LiveTracker:
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
+        self._listeners = []
+        self._reset_gaze = False
         self.paused_output = False
         self._last_snap = 0.0
         self.snap_dir = models
-        from .autocal import AutoLids, DriftCorrector, PlaySaver, SlipDetector
-        self.autolids = AutoLids(self.calib)
-        self.drift = DriftCorrector(max_deg=self.lc.get("drift_max_deg", 3.0))
+        from .autocal import AutoAlign, AutoLids, SlipDetector
+        self.autolids = AutoLids(self._cal)
+        self.align = AutoAlign(self.lc.get("align_max_deg", _LIVE["align_max_deg"]), self._cal.centre_yaw,
+                               self._cal.centre_pitch, bool(self.lc.get("auto_align", True)))
+        self._align_cal = self._cal
+        self._aligned_at = self._aligned_time(self._cal)
         self.slip = SlipDetector(warn_px=self.lc.get("slip_warn_px", 7.0))
-        self.saver = None
-        if self.lc.get("save_play_frames", True):
-            try:
-                self.saver = PlaySaver(resolve_path(self.lc.get("play_dir", "data/play")),
-                                       keep_frames=self.lc.get("play_keep_frames", 60000), log=log)
-            except Exception as exc:
-                log(f"Not saving play frames: {exc}")
+
+    # ------------------------------------------------------------------ API
+    @property
+    def calibration(self):
+        """The EyeCalibration in use."""
+        with self._lock:
+            return self._cal
+
+    def set_calibration(self, cal):
+        """Swaps the calibration (thread-safe) and restarts the gaze filters. A calibration whose gaze or recentre section
+        is newer than the current one's counts as aligned by hand: the auto-align learns the gaze centre again."""
+        with self._lock:
+            self._cal = cal if cal is not None else EyeCalibration()
+            self.autolids.calibration = self._cal
+            self._reset_gaze = True
+
+    def add_listener(self, fn):
+        """fn(raw, t) is called on the tracker thread after each prediction (raw: Predictor.predict's dict, t:
+        time.perf_counter())."""
+        with self._lock:
+            self._listeners = self._listeners + [fn]
+
+    def remove_listener(self, fn):
+        with self._lock:
+            self._listeners = [f for f in self._listeners if f is not fn]
+
+    @staticmethod
+    def _aligned_time(cal):
+        """When the gaze was last aligned by hand (Recentre or quick calibration) in cal, as a timestamp; 0 if never."""
+        ts = [d.timestamp() for d in (cal.done(SECTION_RECENTRE), cal.done(SECTION_GAZE)) if d is not None]
+        return max(ts, default=0.0)
 
     def _snapshot(self, grays, raw, out):
         """Writes live_snapshot.jpg + live_values.json once a second (for checking remotely)."""
@@ -463,8 +1170,6 @@ class LiveTracker:
             self._thread.join(timeout=3)
         self.osc.close()
         self.module.close()
-        if self.saver is not None:
-            self.saver.close()
         if self.extra:
             self.extra.close()
 
@@ -472,31 +1177,53 @@ class LiveTracker:
         with self._lock:
             return dict(self.state), {k: dict(v) for k, v in self.raw.items()}, self.fps
 
+    # ------------------------------------------------------------------ loop
     def _frames(self, last):
-        grays, newest = {}, False
-        for e, r in self.readers.items():
-            seq, _, jpeg = r.get_latest()
-            if jpeg is None:
-                continue
-            if seq != last.get(e):
-                newest = True
-                last[e] = seq
-            grays[e] = jpeg
-        return grays, newest
+        """The newest frame of each eye when at least one is new: a new frame of one eye waits up to pair_wait_ms for the
+        other's. A frame older than STALE_FRAME_S counts as that eye missing. None when nothing is new."""
+        latest = {e: r.get_latest() for e, r in self.readers.items()}
+        new = [e for e, (seq, _, jpeg) in latest.items() if jpeg is not None and seq != last.get(e)]
+        if not new:
+            return None
+        wait_s = float(self.lc.get("pair_wait_ms", _LIVE["pair_wait_ms"])) / 1000.0
+        if len(new) == 1 and wait_s > 0:
+            other = "right" if new[0] == "left" else "left"
+            r = self.readers.get(other)
+            if r is not None and latest[other][2] is not None:
+                deadline = time.perf_counter() + wait_s
+                while time.perf_counter() < deadline and not self._stop.is_set():
+                    got = r.get_latest()
+                    if got[0] != last.get(other):
+                        latest[other] = got
+                        break
+                    time.sleep(0.0005)
+        now = time.perf_counter()
+        jpegs = {}
+        for e, (seq, t_arr, jpeg) in latest.items():
+            last[e] = seq
+            if jpeg is not None and now - t_arr <= STALE_FRAME_S:
+                jpegs[e] = jpeg
+        return jpegs
 
     def _run(self):
         last = {}
         times = []
         while not self._stop.is_set():
-            self.predictor.reload()
             if not self.predictor.ready:
-                time.sleep(0.5)
+                self.predictor.reload()
+                time.sleep(0.2)
                 continue
-            jpegs, new = self._frames(last)
-            if not new:
+            jpegs = self._frames(last)
+            if jpegs is None:
                 time.sleep(0.001)
                 continue
-            grays = {e: decode_gray(j) for e, j in jpegs.items()}
+            grays = {}
+            for e, j in jpegs.items():
+                g = decode_gray(j)
+                if g is not None:
+                    grays[e] = g
+            if not grays:
+                continue
             try:
                 raw = self.predictor.predict(grays)
             except Exception as exc:
@@ -504,40 +1231,92 @@ class LiveTracker:
                 time.sleep(0.5)
                 continue
             t = time.perf_counter()
-            cal = {}
-            for e, v in raw.items():
-                y, p = self.calib.gaze(e, v["yaw"], v["pitch"])
-                cal[e] = dict(v, yaw=y, pitch=p, open=self.calib.openness(e, v["open"]))
-            out = self.post(cal, t)
-            # self-correction while playing
-            opens = {"left": out["open_l"], "right": out["open_r"]}
+            with self._lock:
+                cal = self._cal
+                reset, self._reset_gaze = self._reset_gaze, False
+                listeners = self._listeners
+            if reset:
+                self.post.reset_gaze()
+            cp = {e: cal.apply(e, v) for e, v in raw.items()}
+            out = self.post(cp, t, cal)
             if self.lc.get("auto_eyelids", True):
-                self.autolids.feed(raw, t)
-            if self.lc.get("auto_drift", True):
-                # (without the slider offsets, so moving a slider isn't "corrected" away)
-                fy = 0.5 * (out["left_yaw"] + out["right_yaw"]) - self.lc.get("yaw_offset_deg", 0.0)
-                fp = 0.5 * (out["left_pitch"] + out["right_pitch"]) - self.lc.get("pitch_offset_deg", 0.0)
-                off = self.drift.feed(fy, fp, min(opens.values()) > 0.6, t)
-                for side in ("left", "right"):
-                    out[f"{side}_yaw"] += float(off[0])
-                    out[f"{side}_pitch"] += float(off[1])
-                out["drift_yaw"], out["drift_pitch"] = float(off[0]), float(off[1])
+                self.autolids.feed(raw["left"]["open"] if "left" in raw else None,
+                                   raw["right"]["open"] if "right" in raw else None, t)
+            self._align_frame(cal, out, t)
+            opens = {"left": out["open_l"], "right": out["open_r"]}
             out["slip_px"] = self.slip.feed(grays, opens, t)
             out["headset_moved"] = self.slip.moved
-            if self.saver is not None:
-                self.saver.offer(jpegs, raw, t)
             if self.lc.get("pupils", True):
-                for e, side in (("left", "l"), ("right", "r")):
-                    out[f"pupil_{side}"] = self.pupils[e].update(grays.get(e), out[f"open_{side}"])
+                self._pupils(grays, raw, out)
             if not self.paused_output:
                 self._send(out)
             times.append(t)
             times = [x for x in times if t - x < 1.0]
             with self._lock:
                 self.state, self.raw, self.fps = out, raw, float(len(times))
+            for fn in listeners:
+                try:
+                    fn(raw, t)
+                except Exception as exc:
+                    self.log(f"Live tracking listener error: {exc}")
             if t - self._last_snap > 1.0:
                 self._last_snap = t
                 self._snapshot(grays, raw, out)
+
+    def _pupils(self, grays, raw, out):
+        """Pupil size per eye: near the model's pupil point while it sees the pupil (models with the pupil output),
+        else from the image alone while the eye reads open."""
+        for e, s in (("left", "l"), ("right", "r")):
+            g = grays.get(e)
+            pu = (raw.get(e) or {}).get("pupil")
+            if pu is not None and g is not None:
+                c = self.predictor.input_to_camera(e, pu[0], pu[1], g.shape[1], g.shape[0])
+                out["pupil_" + s] = self.pupils[e].update(g, out["open_" + s], centre=c, visible=pu[2])
+            else:
+                out["pupil_" + s] = self.pupils[e].update(g, out["open_" + s])
+
+    def _align_frame(self, cal, out, t):
+        """Keep gaze aligned for one frame: a calibration aligned by hand since the last one starts the auto-align
+        learning again (else its saved centre is taken), the gaze before the shift is fed (without the offset sliders,
+        so moving a slider isn't corrected away), and the shift is added to the gaze sent while it is on."""
+        a = self.align
+        if cal is not self._align_cal:
+            at = self._aligned_time(cal)
+            if at > self._aligned_at:
+                self._aligned_at = at
+                a.aligned(t)
+            else:
+                a.reference(cal.centre_yaw, cal.centre_pitch)
+            self._align_cal = cal
+        a.enabled = bool(self.lc.get("auto_align", True))
+        before = a.state
+        open_ = min(out["open_l"] if out["present_l"] else 1.0, out["open_r"] if out["present_r"] else 1.0)
+        yaw = out["combined_yaw"] - self.lc.get("yaw_offset_deg", 0.0)
+        pitch = out["combined_pitch"] - self.lc.get("pitch_offset_deg", 0.0)
+        if a.feed((out["present_l"] or out["present_r"]) and out["gaze_valid"], yaw, pitch, open_ > a.OPEN_ABOVE, t):
+            self._save_centre(cal, a.ref_yaw, a.ref_pitch)
+        if before == a.REALIGN and a.state == a.STEADY:
+            self.log(f"Gaze aligned again by itself after the headset was put on (shift {a.offset_yaw:+.1f}° across, "
+                     f"{a.offset_pitch:+.1f}° up).")
+        dy, dp = (a.offset_yaw, a.offset_pitch) if a.enabled else (0.0, 0.0)
+        out["align_yaw"], out["align_pitch"], out["align_phase"] = dy, dp, a.state
+        if dy or dp:
+            for k in ("left_yaw", "right_yaw", "combined_yaw"):
+                out[k] += dy
+            for k in ("left_pitch", "right_pitch", "combined_pitch"):
+                out[k] += dp
+
+    def _save_centre(self, cal, yaw, pitch):
+        """The auto-align learned where your gaze sits while aligned: saved in calibration.json (gaze_centre)."""
+        cal.centre_yaw, cal.centre_pitch = yaw, pitch
+        try:
+            c = EyeCalibration.load(self.calibration_path)
+            c.centre_yaw, c.centre_pitch = yaw, pitch
+            c.save(self.calibration_path)
+            self.log(f"Learned where your gaze sits while aligned ({yaw:+.1f}° across, {pitch:+.1f}° up). "
+                     "After the headset is put back on, the gaze is brought back to it.")
+        except OSError as exc:
+            self.log(f"Couldn't save the learned gaze centre: {exc}")
 
     def _send(self, out):
         try:
@@ -557,108 +1336,60 @@ class LiveTracker:
 
     # ------------------------------------------------------------------ quick calibration
     def quick_calibrate(self, display, renderer, points=None, log=None, stop_event=None):
-        """Shows a few dots (and one 'close your eyes'), fits the per-eye correction. ~15 s."""
-        from .overlay import Voice, beep
+        """Shows five dots and one 'close your eyes', fits each eye's gaze and eyelid range and saves it into
+        calibration.json (the other sections' values stay). About 13 s."""
+        from .overlay import Voice
         log = log or self.log
-        voice = Voice() if self.cfg["recorder"].get("voice", True) else None
-
-        def say(t):
-            if voice:
-                voice.say(t)
         stop_event = stop_event or threading.Event()
         if not self.predictor.ready:
-            log("No trained model yet - record a session and train first.")
+            log("No trained model yet. Record a session and train first.")
             return False
+        voice = Voice() if self.cfg["recorder"].get("voice", True) else None
         rc = self.cfg["recorder"]
-        gy, gp = rc["grid_yaw_deg"] * 0.7, rc["grid_pitch_deg"] * 0.7
-        points = points or [(0, 0), (-gy, 0), (gy, 0), (0, gp), (0, -gp)]
-        samples = {e: {"pred": [], "true": [], "open": [], "closed": []} for e in EYES}
+        geo = getattr(renderer, "geo", None)
+        qc = QuickCalibration(rc["grid_yaw_deg"], rc["grid_pitch_deg"], self.cfg["model"]["ipd_mm"],
+                              rc["overlay_distance_m"], cues=_Cues(voice), points=points,
+                              head_angles=geo.head_angles if geo is not None else None)
         self.paused_output = False
-        old_calib = json.loads(json.dumps(self.calib.data))
         slip_refs = []
-        # measure with the identity calibration
-        self.calib.data = {e: {"A": [[1, 0, 0], [0, 1, 0]], "open_ref": 1.0, "closed_ref": 0.0} for e in EYES}
-
-        def collect(seconds, settle, text, target, kind):
-            t0 = time.perf_counter()
-            buf = {e: [] for e in EYES}
-            while time.perf_counter() - t0 < seconds:
-                if stop_event.is_set() or not display.poll():
-                    raise KeyboardInterrupt
-                t = time.perf_counter() - t0
-                scale = 1 + 2 * max(0, 1 - t / settle) if kind == "dot" else 1
-                display.show(renderer.render(text, target, scale))
-                if t > settle:
-                    _, raw, _ = self.snapshot()
-                    for e, v in raw.items():
-                        buf[e].append(v)
-                time.sleep(1 / 20)
-            return buf
-
+        self.add_listener(qc.feed)
         try:
-            say("Quick calibration. Look at each dot.")
-            for tgt in points:
-                buf = collect(1.8, 0.8, "Look at the dot.", tgt, "dot")
-                slip_refs.append({e: decode_gray(r.get_latest()[2]) if r.get_latest()[2] is not None else None
-                                  for e, r in self.readers.items()})
-                for e in EYES:
-                    vs = buf[e]
-                    if len(vs) >= 5:
-                        yaw = float(np.median([v["yaw"] for v in vs]))
-                        pitch = float(np.median([v["pitch"] for v in vs]))
-                        samples[e]["pred"].append((yaw, pitch))
-                        samples[e]["true"].append(self._eye_target(e, tgt))
-                        samples[e]["open"] += [v["open"] for v in vs]
-            say("Close both eyes until the beep.")
-            time.sleep(1.5)
-            beep(520, 120)
-            buf = collect(2.5, 1.0, "Close both eyes until the beep.", (0, 0), "text")
-            beep(990, 180)
-            say("Done.")
-            for e in EYES:
-                samples[e]["closed"] += [v["open"] for v in buf[e]]
-        except KeyboardInterrupt:
-            self.calib.data = old_calib
-            log("Calibration cancelled.")
-            return False
+            qc.begin(time.perf_counter())
+            shown = -2
+            while True:
+                if stop_event.is_set() or not display.poll():
+                    log("Calibration cancelled. The calibration is unchanged.")
+                    return False
+                p = qc.advance(time.perf_counter())
+                if p["index"] != shown:
+                    if shown >= 0:   # a dot just ended: keep a camera picture for the headset-moved check
+                        slip_refs.append({e: decode_gray(r.get_latest()[2]) if r.get_latest()[2] is not None else None
+                                          for e, r in self.readers.items()})
+                    shown = p["index"]
+                if p["done"]:
+                    break
+                display.show(renderer.render(p["text"], p["target"], p["dot_scale"]))
+                time.sleep(1 / 20)
         finally:
+            self.remove_listener(qc.feed)
             if voice:
                 time.sleep(0.8)
                 voice.close()
-
-        new = {}
-        for e in EYES:
-            s = samples[e]
-            A = Calibration.fit(s["pred"], s["true"])
-            open_ref = float(np.median(s["open"])) if s["open"] else 1.0
-            closed_ref = float(np.median(s["closed"])) if s["closed"] else 0.0
-            if closed_ref > 0.35:  # eye didn't read as closed (late / not fully closed): keep the model's own scale
-                closed_ref = 0.0
-            if open_ref - closed_ref < 0.3:  # model didn't see a clear difference: don't rescale
-                open_ref, closed_ref = 1.0, 0.0
-            new[e] = {"A": A, "open_ref": open_ref, "closed_ref": closed_ref}
-            res = [np.hypot(*(np.array(Calibration_apply(A, p)) - np.array(t)))
-                   for p, t in zip(s["pred"], s["true"])]
-            if res:
-                log(f"{e} eye: {len(s['pred'])} dots, remaining error {np.mean(res):.1f}°")
-        self.calib.data = new
-        self.autolids.calib = self.calib
-        self.calib.save()
-        self.drift.reset(time.perf_counter())
+        fit, summary = qc.fit()
+        if fit is None:
+            log(summary)
+            return False
+        cal = EyeCalibration.load(self.calibration_path)
+        cal.take_quick(fit)
+        cal.mark_done(SECTION_GAZE, datetime.now())
+        try:
+            cal.save(self.calibration_path)
+        except OSError as exc:
+            summary = f"The calibration could not be saved: {exc}"
+        self.set_calibration(cal)
         if slip_refs:
             self.slip.clear()
             for g in slip_refs:
                 self.slip.add_reference(g)
-        for f in self.post.f.values():
-            f.reset()
-        log("Calibration saved.")
+        log(summary)
         return True
-
-    def _eye_target(self, eye, tgt):
-        from .dataset import eye_gaze
-        rc = self.cfg["recorder"]
-        return eye_gaze(tgt[0], tgt[1], eye, self.cfg["model"]["ipd_mm"] / 1000.0, rc["overlay_distance_m"])
-
-
-def Calibration_apply(A, p):
-    return (A[0][0] * p[0] + A[0][1] * p[1] + A[0][2], A[1][0] * p[0] + A[1][1] * p[1] + A[1][2])
