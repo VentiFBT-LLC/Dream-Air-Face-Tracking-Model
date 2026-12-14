@@ -21,6 +21,7 @@ new session (or a top-up) and retrain.** Older models still load.
     eyelid, squint and wide prompts still count in full for those.
   - The full session and top-ups add 16 dots 4° and 7° from the centre and a small moving dot through the centre (the
     full session is now about 8 minutes).
+  - On real recordings, retrained: gaze error within 10° of the centre fell from 3.3° to 1.3°.
   - **Record a new session, or a top-up, and retrain.** Retraining on older recordings uses the new limit, but
     can't add the missing directions.
 
