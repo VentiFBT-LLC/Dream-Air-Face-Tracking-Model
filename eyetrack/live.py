@@ -11,6 +11,10 @@ Steps, in order:
      to close together is a blink; a measured wink never pulls the open eye shut.
      "fused": one confident gaze plus a small vergence, eyelids pulled together unless it's a real wink
   5. One Euro filters, eyelids that never slow down a blink, the auto-align (keep gaze aligned), pupils
+
+The headset slip follower (facet_eye.slip.SlipFollower, one per eye) moves each eye's crop to where the face sits in the
+camera picture now, against the model's trained reference (model_meta.json slip_reference) or one taken live after a
+gaze calibration (and once 2 s after tracking starts).
 """
 import json
 import math
@@ -23,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from facet_eye.data import crop_px, eye_direction, prep_eye, to_input
+from facet_eye.slip import OPEN_MIN as SLIP_OPEN_MIN, PEAK_MIN as SLIP_PEAK_MIN, Reference as SlipReference, SlipFollower
 
 from .calibration import WINK_OPEN_ABOVE_DEFAULT, EyeCalibration, SECTION_GAZE, SECTION_RECENTRE
 from .config import DEFAULTS, resolve_path
@@ -34,6 +39,10 @@ NAN = float("nan")
 _LIVE = DEFAULTS["live"]
 # a camera frame older than this counts as that eye missing
 STALE_FRAME_S = 0.5
+# without a trained slip reference, a live one is taken this long after tracking starts
+SLIP_AUTO_CAPTURE_S = 2.0
+# the slip follower's measures failing this long while the eye is open counts as the headset moved
+SLIP_LOST_S = 5.0
 
 
 def _clip(v, lo, hi):
@@ -210,25 +219,31 @@ class InputSpec:
             crops[e] = r
         return cls(size, mirror, crops), None
 
-    def crop_rect(self, eye, w, h):
-        """The eye's crop in a w x h frame in pixels (x, y, cw, ch), as prep_eye cuts it; the whole frame for older models."""
+    def crop_rect(self, eye, w, h, offset=None):
+        """The eye's crop in a w x h frame in pixels (x, y, cw, ch), as prep_eye cuts it (moved by the slip offset, whole
+        camera px (dx, dy)); the whole frame for older models."""
         if self.crop is None:
             return 0, 0, w, h
-        return crop_px(self.crop[eye], w, h)
+        x, y, cw, ch = crop_px(self.crop[eye], w, h)
+        if offset:
+            x, y = x + int(round(offset[0])), y + int(round(offset[1]))
+        return x, y, cw, ch
 
-    def input_to_camera(self, eye, u, v, w, h):
+    def input_to_camera(self, eye, u, v, w, h, offset=None):
         """A point in the model's input as displayed (the right eye unmirrored), 0..1 each way with 0 the left or top edge,
         to camera pixels (continuous: pixel (0, 0)'s centre is (0.5, 0.5))."""
-        x, y, cw, ch = self.crop_rect(eye, w, h)
+        x, y, cw, ch = self.crop_rect(eye, w, h, offset)
         return x + u * cw, y + v * ch
 
-    def camera_to_input(self, eye, x, y, w, h):
-        cx, cy, cw, ch = self.crop_rect(eye, w, h)
+    def camera_to_input(self, eye, x, y, w, h, offset=None):
+        cx, cy, cw, ch = self.crop_rect(eye, w, h, offset)
         return (x - cx) / cw, (y - cy) / ch
 
-    def prep(self, gray, eye):
-        """The model's 8-bit input for one camera frame, as the model sees it (the right eye mirrored)."""
-        return prep_eye(gray, eye, self.size, rect=self.crop[eye] if self.crop else None, mirror=self.mirror_right)
+    def prep(self, gray, eye, offset=None):
+        """The model's 8-bit input for one camera frame, as the model sees it (the right eye mirrored); offset: the slip
+        follower's (dx, dy) camera px the crop moves by."""
+        return prep_eye(gray, eye, self.size, rect=self.crop[eye] if self.crop else None, mirror=self.mirror_right,
+                        offset=offset)
 
 
 class Predictor:
@@ -368,25 +383,27 @@ class Predictor:
         self._pending = threading.Thread(target=self.reload, daemon=True)
         self._pending.start()
 
-    def prep(self, gray, eye):
+    def prep(self, gray, eye, offset=None):
         """What the running model sees of one camera frame (8-bit, size x size, the right eye mirrored)."""
-        return self.spec.prep(gray, eye)
+        return self.spec.prep(gray, eye, offset)
 
-    def input_to_camera(self, eye, u, v, frame_w, frame_h):
+    def input_to_camera(self, eye, u, v, frame_w, frame_h, offset=None):
         """A point in the model's input as displayed (e.g. the pupil output's u, v) to camera pixels (x, y)."""
-        return self.spec.input_to_camera(eye, u, v, frame_w, frame_h)
+        return self.spec.input_to_camera(eye, u, v, frame_w, frame_h, offset)
 
-    def predict(self, grays):
-        """grays: {'left': img or None, 'right': img or None} -> {eye: dict}; an eye not seen is absent."""
+    def predict(self, grays, offsets=None):
+        """grays: {'left': img or None, 'right': img or None} -> {eye: dict}; an eye not seen is absent. offsets: {eye:
+        (dx, dy)} the slip follower's crop offsets (None: not moved)."""
         self._poll()
         eyes = [e for e in EYES if grays.get(e) is not None]
         if not eyes:
             return {}
+        offsets = offsets or {}
         with self._run_lock:
             sess, spec, scale, pidx = self.sess, self.spec, self.scale, self.pupil_index
             if sess is None:
                 return {}
-            u8 = np.stack([spec.prep(grays[e], e) for e in eyes])
+            u8 = np.stack([spec.prep(grays[e], e, offsets.get(e)) for e in eyes])
             x = to_input(u8, [0.0 if e == "left" else 1.0 for e in eyes])
             res = sess.run(None, {self._input_name: x})
         gaze, logvar, op, sq, wd = res[:5]
@@ -923,6 +940,23 @@ def to_etvr(out, lc):
     }
 
 
+def slip_text(out):
+    """What the live status says about the headset slip follower ('' when nothing): each eye's crop offset when it is
+    not (0, 0), e.g. "following a headset slip: left 12 px right, 3 px down", or that no reference is taken yet."""
+    parts = []
+    for eye, s in (("left", "l"), ("right", "r")):
+        dx, dy = out.get("slip_" + s) or (0, 0)
+        d = ([f"{abs(dx)} px {'right' if dx > 0 else 'left'}"] if dx else []) \
+            + ([f"{abs(dy)} px {'down' if dy > 0 else 'up'}"] if dy else [])
+        if d:
+            parts.append(f"{eye} " + ", ".join(d))
+    if parts:
+        return "following a headset slip: " + "; ".join(parts)
+    if out.get("slip_state") in ("no reference", "capturing"):
+        return "headset slip: no reference yet"
+    return ""
+
+
 # --------------------------------------------------------------------------- quick calibration
 class QuickCalibration:
     """About 13 s: five dots (1.8 s each, the median raw gaze after 0.8 s of settling), then the eyes closed (a 520 Hz
@@ -1093,13 +1127,20 @@ class LiveTracker:
         self.paused_output = False
         self._last_snap = 0.0
         self.snap_dir = models
-        from .autocal import AutoAlign, AutoLids, SlipDetector
+        from .autocal import AutoAlign, AutoLids
         self.autolids = AutoLids(self._cal)
         self.align = AutoAlign(self.lc.get("align_max_deg", _LIVE["align_max_deg"]), self._cal.centre_yaw,
                                self._cal.centre_pitch, bool(self.lc.get("auto_align", True)))
         self._align_cal = self._cal
         self._aligned_at = self._aligned_time(self._cal)
-        self.slip = SlipDetector(warn_px=self.lc.get("slip_warn_px", 7.0))
+        # headset slip: one follower per eye (tracker thread only); the model's trained reference is taken on its load
+        self.slip = {e: SlipFollower() for e in EYES}
+        self._slip_on = False           # following now (live slip_follow, and a model with an eye crop)
+        self._slip_loads = None         # the Predictor load the followers' references belong to
+        self._slip_auto = {e: None for e in EYES}    # when following started: a live reference is taken 2 s later
+        self._slip_seen = {e: None for e in EYES}    # the reference the failure clock below belongs to
+        self._slip_fail = {e: None for e in EYES}    # since when the measures fail while the eye is open
+        self._slip_capture = False      # a gaze calibration finished: take live references (capture_slip_reference)
 
     # ------------------------------------------------------------------ API
     @property
@@ -1115,6 +1156,12 @@ class LiveTracker:
             self._cal = cal if cal is not None else EyeCalibration()
             self.autolids.calibration = self._cal
             self._reset_gaze = True
+
+    def capture_slip_reference(self):
+        """A gaze calibration just finished, so where the headset sits now is right: each eye without a trained slip
+        reference takes a new live one from its next open frames (and starts again from offset 0)."""
+        with self._lock:
+            self._slip_capture = True
 
     def add_listener(self, fn):
         """fn(raw, t) is called on the tracker thread after each prediction (raw: Predictor.predict's dict, t:
@@ -1225,7 +1272,8 @@ class LiveTracker:
             if not grays:
                 continue
             try:
-                raw = self.predictor.predict(grays)
+                offsets = self._slip_prepare(time.perf_counter())
+                raw = self.predictor.predict(grays, offsets)
             except Exception as exc:
                 self.log(f"Model error: {exc}")
                 time.sleep(0.5)
@@ -1243,9 +1291,7 @@ class LiveTracker:
                 self.autolids.feed(raw["left"]["open"] if "left" in raw else None,
                                    raw["right"]["open"] if "right" in raw else None, t)
             self._align_frame(cal, out, t)
-            opens = {"left": out["open_l"], "right": out["open_r"]}
-            out["slip_px"] = self.slip.feed(grays, opens, t)
-            out["headset_moved"] = self.slip.moved
+            self._slip_feed(grays, raw, offsets, out, t)
             if self.lc.get("pupils", True):
                 self._pupils(grays, raw, out)
             if not self.paused_output:
@@ -1270,10 +1316,90 @@ class LiveTracker:
             g = grays.get(e)
             pu = (raw.get(e) or {}).get("pupil")
             if pu is not None and g is not None:
-                c = self.predictor.input_to_camera(e, pu[0], pu[1], g.shape[1], g.shape[0])
+                c = self.predictor.input_to_camera(e, pu[0], pu[1], g.shape[1], g.shape[0], out["slip_" + s])
                 out["pupil_" + s] = self.pupils[e].update(g, out["open_" + s], centre=c, visible=pu[2])
             else:
                 out["pupil_" + s] = self.pupils[e].update(g, out["open_" + s])
+
+    # ------------------------------------------------------------------ headset slip
+    def _slip_prepare(self, t):
+        """Before a frame's prediction: a newly loaded model's trained references, following turned on or off, a
+        calibration's capture request. The crop offsets for this frame ({eye: (dx, dy)}), or None when not following."""
+        if self.predictor.loads != self._slip_loads:
+            self._slip_loads = self.predictor.loads
+            self._slip_model(t)
+        on = bool(self.lc.get("slip_follow", True)) and self.predictor.spec.facet_model
+        if on and not self._slip_on:
+            for e in EYES:
+                self.slip[e].reset()
+                self._slip_auto[e] = t
+                self._slip_fail[e] = None
+        self._slip_on = on
+        with self._lock:
+            capture, self._slip_capture = self._slip_capture, False
+        if capture and on:
+            for e in EYES:
+                self.slip[e].capture()      # a trained reference is kept
+                self._slip_auto[e] = None
+        return {e: self.slip[e].offset for e in EYES} if on else None
+
+    def _slip_model(self, t):
+        """The running model changed: an eye with a trained reference (model_meta.json slip_reference) follows from it;
+        an eye whose follower had the old model's reference takes a live one 2 s from now; a live reference is kept."""
+        refs = self.predictor.meta.get("slip_reference")
+        refs = refs if isinstance(refs, dict) else {}
+        for e in EYES:
+            j = refs.get(e)
+            ref = SlipReference.from_json(j) if isinstance(j, dict) else None
+            if ref is not None:
+                self.slip[e] = SlipFollower(ref)
+            elif self.slip[e].trained:
+                self.slip[e] = SlipFollower()
+                self._slip_auto[e] = t
+
+    def _slip_feed(self, grays, raw, offsets, out, t):
+        """After a frame's prediction: each eye's follower gets its camera frame and the model's raw openness. Output:
+        slip_l / slip_r (the offset this frame's crop used, camera px), slip_px (the longer one), slip_state and
+        headset_moved (a follower at its limit, or its measures failing for 5 s while the eye is open)."""
+        moved = False
+        states = set()
+        for e, s in (("left", "l"), ("right", "r")):
+            out["slip_" + s] = offsets[e] if offsets else (0, 0)
+            if not self._slip_on:
+                continue
+            f, g = self.slip[e], grays.get(e)
+            if g is not None and f.trained and g.shape != f.reference.shape:
+                self.log(f"The model's slip reference for the {e} eye doesn't fit this camera picture. Taking one live.")
+                f = self.slip[e] = SlipFollower()
+                self._slip_auto[e] = t
+            if f.reference is None and f.state != "capturing" and self._slip_auto[e] is not None \
+                    and t - self._slip_auto[e] >= SLIP_AUTO_CAPTURE_S:
+                f.capture()
+                self._slip_auto[e] = None
+            if f.reference is not self._slip_seen[e]:
+                self._slip_seen[e] = f.reference
+                f.peak = NAN            # no measure against this reference yet
+                self._slip_fail[e] = None
+            op = (raw.get(e) or {}).get("open")
+            f.feed(g, op, t)
+            states.add(f.state)
+            if f.state != "following":
+                continue
+            lim = f.max_px if f.max_px is not None else f.reference.b
+            if f.target is not None and max(abs(f.target[0]), abs(f.target[1])) >= lim:
+                moved = True
+            if op is not None and op >= SLIP_OPEN_MIN:
+                if f.peak < SLIP_PEAK_MIN:
+                    if self._slip_fail[e] is None:
+                        self._slip_fail[e] = t
+                    elif t - self._slip_fail[e] >= SLIP_LOST_S:
+                        moved = True
+                else:
+                    self._slip_fail[e] = None
+        out["slip_px"] = max(math.hypot(*out["slip_l"]), math.hypot(*out["slip_r"]))
+        out["headset_moved"] = moved
+        out["slip_state"] = ("off" if not self._slip_on else "capturing" if "capturing" in states
+                             else "no reference" if "no reference" in states else "following")
 
     def _align_frame(self, cal, out, t):
         """Keep gaze aligned for one frame: a calibration aligned by hand since the last one starts the auto-align
@@ -1337,7 +1463,7 @@ class LiveTracker:
     # ------------------------------------------------------------------ quick calibration
     def quick_calibrate(self, display, renderer, points=None, log=None, stop_event=None):
         """Shows five dots and one 'close your eyes', fits each eye's gaze and eyelid range and saves it into
-        calibration.json (the other sections' values stay). About 13 s."""
+        calibration.json (the other sections' values stay), then takes live slip references. About 13 s."""
         from .overlay import Voice
         log = log or self.log
         stop_event = stop_event or threading.Event()
@@ -1351,21 +1477,14 @@ class LiveTracker:
                               rc["overlay_distance_m"], cues=_Cues(voice), points=points,
                               head_angles=geo.head_angles if geo is not None else None)
         self.paused_output = False
-        slip_refs = []
         self.add_listener(qc.feed)
         try:
             qc.begin(time.perf_counter())
-            shown = -2
             while True:
                 if stop_event.is_set() or not display.poll():
                     log("Calibration cancelled. The calibration is unchanged.")
                     return False
                 p = qc.advance(time.perf_counter())
-                if p["index"] != shown:
-                    if shown >= 0:   # a dot just ended: keep a camera picture for the headset-moved check
-                        slip_refs.append({e: decode_gray(r.get_latest()[2]) if r.get_latest()[2] is not None else None
-                                          for e, r in self.readers.items()})
-                    shown = p["index"]
                 if p["done"]:
                     break
                 display.show(renderer.render(p["text"], p["target"], p["dot_scale"]))
@@ -1387,9 +1506,6 @@ class LiveTracker:
         except OSError as exc:
             summary = f"The calibration could not be saved: {exc}"
         self.set_calibration(cal)
-        if slip_refs:
-            self.slip.clear()
-            for g in slip_refs:
-                self.slip.add_reference(g)
+        self.capture_slip_reference()
         log(summary)
         return True

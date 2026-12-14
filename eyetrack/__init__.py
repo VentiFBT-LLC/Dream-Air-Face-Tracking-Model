@@ -1,2 +1,2 @@
 """Personal eye-tracking toolkit for the Pimax Dream Air (via SRanibro's camera stream)."""
-__version__ = "0.5.0"
+__version__ = "0.6.0"

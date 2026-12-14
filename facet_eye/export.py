@@ -31,8 +31,9 @@ def write_status(out_dir, **kw):
         pass
 
 
-def meta_for(cfg, crop, frame, metrics, info, pupil=False):
-    """model_meta.json v3 (see the contract): the v2 keys plus format, crop and preprocessing; v3.1 adds the pupil output."""
+def meta_for(cfg, crop, frame, metrics, info, pupil=False, slip_refs=None, slip_offsets=None):
+    """model_meta.json v3 (see the contract): the v2 keys plus format, crop and preprocessing; v3.1 adds the pupil output.
+    slip_refs {eye: slip.Reference} and slip_offsets {session: {eye: (dx, dy)}} add "slip_reference" / "slip_offsets"."""
     size = cfg["size"]
     m = {"format": FORMAT, "version": VERSION, "trainer": TRAINER, "exported": time.strftime("%Y-%m-%d %H:%M:%S"),
          "input_size": size,
@@ -51,11 +52,15 @@ def meta_for(cfg, crop, frame, metrics, info, pupil=False):
               "pupil_output": bool(pupil),
               "architecture": {"width": cfg.get("width", 32), "depth": cfg.get("depth", 1)},
               "metrics": metrics})
+    if slip_refs:
+        m["slip_reference"] = {e: r.to_json() for e, r in slip_refs.items()}
+    if slip_offsets is not None:
+        m["slip_offsets"] = {s: {e: [int(v[0]), int(v[1])] for e, v in o.items()} for s, o in slip_offsets.items()}
     m.update(info)
     return m
 
 
-def export(model, out_dir, cfg, crop, frame, metrics, info):
+def export(model, out_dir, cfg, crop, frame, metrics, info, slip_refs=None, slip_offsets=None):
     """Writes model.onnx and model_meta.json (each atomically). Returns the meta."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -73,7 +78,8 @@ def export(model, out_dir, cfg, crop, frame, metrics, info):
         torch.onnx.export(m, dummy, str(tmp), **kwargs)
     check_onnx(m, tmp, cfg["size"])
     os.replace(tmp, out_dir / "model.onnx")
-    meta = meta_for(cfg, crop, frame, metrics, info, pupil=PUPIL_OUTPUT in names)
+    meta = meta_for(cfg, crop, frame, metrics, info, pupil=PUPIL_OUTPUT in names, slip_refs=slip_refs,
+                    slip_offsets=slip_offsets)
     write_json(out_dir / "model_meta.json", meta)
     model.to(dev)
     return meta

@@ -11,7 +11,7 @@ else:                                       # running from source
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
-CONFIG_VERSION = 6
+CONFIG_VERSION = 7
 # settings whose defaults changed, or that are gone; an older config.json gets these reset to the new defaults
 # (a key no longer in DEFAULTS is removed)
 _UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"), ("recorder", "ramp_seconds")],
@@ -20,7 +20,8 @@ _UPGRADED = {2: [("recorder", "eyelid_settle_s"), ("recorder", "eyelid_step_s"),
              5: [("live", "save_play_frames")],
              6: [("recorder", "fixation_record_s"),
                  ("live", "auto_drift"), ("live", "drift_max_deg"), ("live", "background_training"),
-                 ("live", "save_play_frames"), ("live", "play_dir"), ("live", "play_keep_frames")]}
+                 ("live", "save_play_frames"), ("live", "play_dir"), ("live", "play_keep_frames")],
+             7: [("live", "slip_warn_px")]}
 
 DEFAULTS = {
     "config_version": CONFIG_VERSION,
@@ -94,7 +95,7 @@ DEFAULTS = {
         "auto_eyelids": True,        # keep adapting the "fully open" level while playing
         "auto_align": True,          # keep the gaze aligned by itself after the headset is put back on, or slips
         "align_max_deg": 5.0,        # ... but never shift it more than this either way
-        "slip_warn_px": 7.0,         # headset moved this much (camera pixels) -> ask for quick calibrate
+        "slip_follow": True,         # move each eye's crop with the headset when it slips on the face
         # each eye on its own ("independent") or one fused gaze plus vergence, eyelids pulled together ("fused")
         "eye_mode": "independent",
         "borrow_blend_ms": 100.0,    # independent: an eye that was lost blends back to its own gaze over this long

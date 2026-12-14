@@ -2,15 +2,13 @@
 
 AutoLids     keeps learning what "fully open" looks like for you right now (headset position)
 AutoAlign    keeps the gaze aligned as the headset is taken off and put back on, or slips
-SlipDetector notices when the headset has moved on your face (compares the camera picture
-             to the one taken at calibration) and asks for a quick calibration
+(The headset slip follower that moves the eye crop is facet_eye.slip.SlipFollower, run by eyetrack/live.py.)
 
 AutoLids and AutoAlign are ported from Facet's eye tracking (app/Eye/EyeFilters.cs AutoLids,
 app/Eye/EyeAutoAlign.cs).
 """
 from collections import deque
 
-import cv2
 import numpy as np
 
 
@@ -160,65 +158,3 @@ class AutoAlign:
         wp = max(-m, min(m, self.ref_pitch - self._med_p))
         self.offset_yaw += max(-step, min(step, wy - self.offset_yaw))
         self.offset_pitch += max(-step, min(step, wp - self.offset_pitch))
-
-
-class SlipDetector:
-    """Compares the camera picture with pictures taken during calibration (at several gaze
-    directions, so eye movement itself doesn't count as a shift). The best-matching one tells
-    how far the face has moved relative to the camera."""
-
-    def __init__(self, warn_px=7.0, max_refs=12):
-        self.refs = {"left": [], "right": []}
-        self.shifts = {"left": deque(maxlen=15), "right": deque(maxlen=15)}
-        self.warn_px = warn_px
-        self.max_refs = max_refs
-        self.last = 0.0
-        self.win = cv2.createHanningWindow((100, 100), cv2.CV_32F)
-
-    @staticmethod
-    def _prep(g):
-        small = cv2.resize(g, (100, 100), interpolation=cv2.INTER_AREA).astype(np.float32)
-        return cv2.GaussianBlur(small, (5, 5), 0)
-
-    def clear(self):
-        for e in self.refs:
-            self.refs[e].clear()
-            self.shifts[e].clear()
-
-    def add_reference(self, grays):
-        for e, g in grays.items():
-            if g is not None and e in self.refs:
-                self.refs[e].append(self._prep(g))
-                del self.refs[e][:-self.max_refs]
-                self.shifts[e].clear()
-
-    def set_reference(self, grays):
-        self.clear()
-        self.add_reference(grays)
-
-    def feed(self, grays, opens, t):
-        """Returns the estimated headset shift in camera pixels (median over ~15 s)."""
-        if t - self.last < 1.0:
-            return self.value()
-        self.last = t
-        for e, g in grays.items():
-            if g is None or opens.get(e, 0) < 0.6:
-                continue
-            refs = self.refs.get(e)
-            if not refs or len(refs) < self.max_refs // 2:
-                # no calibration pictures yet: collect some from normal use (one every second)
-                self.add_reference({e: g})
-                continue
-            cur = self._prep(g)
-            best = max((cv2.phaseCorrelate(r, cur, self.win) for r in refs), key=lambda r: r[1])
-            if best[1] > 0.2:
-                self.shifts[e].append(2.0 * float(np.hypot(*best[0])))  # back to 200 px scale
-        return self.value()
-
-    def value(self):
-        vals = [np.median(q) for q in self.shifts.values() if len(q) >= 8]
-        return float(min(vals)) if vals else 0.0   # both eyes must agree the headset moved
-
-    @property
-    def moved(self):
-        return self.value() > self.warn_px

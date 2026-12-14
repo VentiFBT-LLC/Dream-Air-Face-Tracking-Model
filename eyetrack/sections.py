@@ -660,7 +660,8 @@ def run_quick_measure(kind, cfg, tracker, readers, display_factory, models_dir, 
     """Recentre gaze ("recentre": about 1.5 s on the centre dot; each eye's straight ahead is moved onto the dot) or Set
     wide neutral ("neutral": about 1.5 s with the eyes relaxed; that wide and squint then send 0), while the LiveTracker
     runs. Saved into models_dir/calibration.json and applied at once; a Recentre counts as aligned by hand for keep gaze
-    aligned. readers is unused (the same shape as run_section). Returns (ok, message); the message is also logged."""
+    aligned and takes live slip references. readers is unused (the same shape as run_section). Returns (ok, message);
+    the message is also logged."""
     def done(ok, text):
         log(text)
         return ok, text
@@ -712,6 +713,8 @@ def run_quick_measure(kind, cfg, tracker, readers, display_factory, models_dir, 
         err = _save_and_apply(cal, models_dir, tracker)
         if err:
             ok, text = False, err
+        elif kind == RECENTRE:
+            tracker.capture_slip_reference()
     return done(ok, text)
 
 

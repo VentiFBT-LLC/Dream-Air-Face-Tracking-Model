@@ -217,7 +217,7 @@ class App:
         self.rec_btn.grid(row=3, column=0, sticky="w", padx=6, pady=6)
         self.rec_state = ttk.Label(t, text="")
         self.rec_state.grid(row=3, column=1, sticky="w", padx=6)
-        self.topup_btn = ttk.Button(t, text="Top-up session (about 2 min)", command=self.start_topup)
+        self.topup_btn = ttk.Button(t, text="Top-up session (about 3 min)", command=self.start_topup)
         self.topup_btn.grid(row=5, column=0, sticky="w", padx=6, pady=2)
         self.topup_lbl = ttk.Label(t, text="", wraplength=560, justify="left")
         self.topup_lbl.grid(row=5, column=1, sticky="w", padx=6)
@@ -259,6 +259,9 @@ class App:
         self.align_var = tk.BooleanVar(value=bool(self.cfg["live"].get("auto_align", True)))
         ttk.Checkbutton(t, text="Keep gaze aligned", variable=self.align_var, command=self._toggle_align).grid(
             row=1, column=3, sticky="w", padx=6, pady=4)
+        self.slip_var = tk.BooleanVar(value=bool(self.cfg["live"].get("slip_follow", True)))
+        ttk.Checkbutton(t, text="Follow headset slips", variable=self.slip_var, command=self._toggle_slip).grid(
+            row=1, column=4, sticky="w", padx=6, pady=4)
         self.live_state = ttk.Label(t, text="Not running.")
         self.live_state.grid(row=4, column=0, columnspan=4, sticky="w", padx=6)
         bars = ttk.Frame(t)
@@ -426,7 +429,8 @@ class App:
             near = None
             pu = r.get("pupil")
             if pu and pu[2] >= 0.5:   # the model's own pupil point: look for the blob there
-                near = self.live.predictor.input_to_camera(eye, pu[0], pu[1], gray.shape[1], gray.shape[0])
+                near = self.live.predictor.input_to_camera(eye, pu[0], pu[1], gray.shape[1], gray.shape[0],
+                                                           state.get("slip_" + s))
             m = measure_pupil(gray, near=near) if near is not None or pu is None else None
             if m:
                 (cx, cy), d = m[1], m[0]
@@ -488,6 +492,10 @@ class App:
             extra = "   headset put on again: re-aligning the gaze..."
         elif abs(state.get("align_yaw") or 0) + abs(state.get("align_pitch") or 0) > 0.3:
             extra = f"   keeping gaze aligned {state.get('align_yaw') or 0:+.1f}° / {state.get('align_pitch') or 0:+.1f}°"
+        from eyetrack.live import slip_text
+        slip = slip_text(state)
+        if slip:
+            extra += "   " + slip
         self.live_state.configure(text=f"Running at {fps:.0f} Hz, sending to VRCFT.{extra}")
         for k, b in self.bars.items():
             b.set(state.get(k))
@@ -713,6 +721,11 @@ class App:
         v = bool(self.align_var.get())
         self.cfg["live"]["auto_align"] = v   # live tracking reads this every frame
         save_setting("live", "auto_align", v)
+
+    def _toggle_slip(self):
+        v = bool(self.slip_var.get())
+        self.cfg["live"]["slip_follow"] = v   # live tracking reads this every frame
+        save_setting("live", "slip_follow", v)
 
     def _busy_reason(self):
         if self.train_proc is not None and self.train_proc.poll() is None:

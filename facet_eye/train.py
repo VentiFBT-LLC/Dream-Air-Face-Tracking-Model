@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 
 EXIT_OK, EXIT_NO_DATA, EXIT_ERROR, EXIT_STOPPED, EXIT_KEPT = 0, 1, 2, 3, 4
-GAZE_PHASES = ("grid", "grid_edge", "grid_check", "pursuit", "look_down_open", "look_up_open")
+GAZE_PHASES = ("grid", "grid_edge", "grid_inner", "grid_check", "pursuit", "look_down_open", "look_up_open")
 DEFAULTS = dict(size=112, width=32, depth=1, batch=256, lr=2e-3, wd=1e-4, aug=1.0, glints=0.0, ema=0.0, epochs=40,
                 patience=8, min_frac=0.6, squint_open=0.6, wink_onset=True, squint_gaze=True,
                 pupil=False, pupil_w=1.0, pupil_vis=0.3, couple=0.0)
@@ -50,7 +50,7 @@ def augment(torch, F, x, s=1.0, glints=0.0):
         return torch.rand(*shape, device=dev)
     ang = (r(n) - 0.5) * 2 * math.radians(7) * s
     sc = 1 + (r(n) - 0.5) * 0.16 * s
-    tx, ty = (r(n) - 0.5) * 0.12 * s, (r(n) - 0.5) * 0.12 * s
+    tx, ty = (r(n) - 0.5) * 0.18 * s, (r(n) - 0.5) * 0.18 * s    # +-0.09 grid units: the follower lags a slip, ~1-3 px off
     cos, sin = torch.cos(ang) / sc, torch.sin(ang) / sc
     theta = torch.stack([torch.stack([cos, -sin, tx], 1), torch.stack([sin, cos, ty], 1)], 1)
     x = F.grid_sample(x, F.affine_grid(theta, x.shape, align_corners=False), mode="bilinear", padding_mode="border",
@@ -99,18 +99,22 @@ def to_net(torch, x01, eye):
 
 
 # ----------------------------------------------------------------------------------------------- loss
-def loss_fn(torch, F, out, y, gaze_scale, cfg=None):
+def loss_fn(torch, F, out, y, gaze_scale, cfg=None, gw=None):
     """Gaze (with its log variance), eyelid, squint, wide and brows; with a pupil head (cfg "pupil"), the pupil position on
     the frames where it is visible, its visibility where it is labelled, and (cfg "couple") a hidden pupil's gaze
-    logvar pushed up to LV_HIDDEN, so the live engine stops trusting that eye."""
+    logvar pushed up to LV_HIDDEN, so the live engine stops trusting that eye. gw: per image weight of its gaze terms
+    (gaze_weights), a weighted mean over the batch's gaze images; None: all 1."""
     gaze, logvar, op, sq, wd, bu, bd = out[:7]
     t = y[:, 0:2] / gaze_scale
     gm = (y[:, 6] > 0.5) & ~torch.isnan(t).any(1)
     total = gaze.sum() * 0.0
     if gm.any():
         g, tt, lv = gaze[gm], t[gm], logvar[gm]
-        nll = 0.5 * ((g - tt) ** 2 * torch.exp(-lv) + lv)     # how sure it is, per image (weighs the eyes live)
-        total = total + 0.5 * nll.mean() + 10.0 * F.smooth_l1_loss(g, tt, beta=0.05)
+        nll = 0.5 * ((g - tt) ** 2 * torch.exp(-lv) + lv).sum(1)     # how sure it is, per image (weighs the eyes live)
+        l1 = F.smooth_l1_loss(g, tt, beta=0.05, reduction="none").sum(1)
+        k = gw[gm] if gw is not None else torch.ones_like(l1)
+        k = k / k.sum().clamp_min(1e-9)
+        total = total + 0.25 * (k * nll).sum() + 5.0 * (k * l1).sum()
     for pred, col, w in ((op, 2, 3.0), (sq, 3, 1.5), (wd, 4, 1.5), (bu, 8, 1.0), (bd, 9, 1.0)):
         tt = y[:, col]
         m = ~torch.isnan(tt)
@@ -129,6 +133,32 @@ def loss_fn(torch, F, out, y, gaze_scale, cfg=None):
         if hm.any():
             total = total + cfg["couple"] * F.relu(LV_HIDDEN - logvar[hm].mean(1)).mean()
     return total
+
+
+GAZE_BIN_DEG = 2.5     # gaze_weights: the size of one gaze spot
+GAZE_CAP_MULT = 4.0    # ... and the most of the gaze loss one spot may carry, in units of the 90th-percentile spot
+
+
+def gaze_weights(Y, w):
+    """Per image weight of its gaze in the loss, so no one spot outweighs the rest. Every eyelid, squint, wide, wink and
+    blink prompt and every calibration section is at the centre dot, and sample_weights draws those up to 6 times more
+    often: on real recordings one 2.5 degree spot at the centre carried 41 % of the gaze loss (the next 4 %), while
+    nothing at all was recorded 3 to 8 degrees out. The model then pulled any gaze it was unsure of onto the centre, a
+    dead zone around (0, 0). Here a spot's share of the drawn gaze weight (w) is capped at GAZE_CAP_MULT times the
+    90th-percentile spot's; images in a spot over the cap get their gaze weight scaled down to it (never up). Images
+    without a gaze label get 1 (unused)."""
+    gw = np.ones(len(Y), np.float32)
+    gm = (Y[:, 6] > 0.5) & np.isfinite(Y[:, :2]).all(1)
+    if gm.sum() < 2:
+        return gw
+    keys = np.floor(Y[gm, :2] / GAZE_BIN_DEG).astype(np.int64)
+    _, inv = np.unique(keys, axis=0, return_inverse=True)
+    inv = inv.reshape(-1)
+    mass = np.bincount(inv, weights=w[gm])
+    share = mass / mass.sum()
+    cap = GAZE_CAP_MULT * float(np.percentile(share, 90))
+    gw[gm] = np.minimum(1.0, cap / np.maximum(share[inv], 1e-12)).astype(np.float32)
+    return gw
 
 
 def sample_weights(Y):
@@ -167,7 +197,7 @@ def evaluate(P, Y, phases, pupil_px=None):
                            ("brow_down_err", 9, "brow_down")):
         mm = ~np.isnan(Y[:, col]) & ~onset
         m[key] = mean(np.abs(P[name][mm] - Y[mm, col]))
-    fix = gm & np.isin(ph, [pid["grid"], pid["grid_edge"], pid["grid_check"]])
+    fix = gm & np.isin(ph, [pid["grid"], pid["grid_edge"], pid["grid_inner"], pid["grid_check"]])
     ecc = np.hypot(Y[:, 0], Y[:, 1])
     d = {"fixation_err_deg": mean(err[fix]), "pursuit_err_deg": mean(err[gm & (ph == pid["pursuit"])]),
          "fixation_err_by_eccentricity": {f"{a}-{b}" if b < 90 else f"{a}+": mean(err[fix & (ecc >= a) & (ecc < b)])
@@ -317,6 +347,8 @@ class Trainer:
         full = [s for s in own if s.full]
         self.val = full[-1] if len(full) >= 2 else None
         train_sessions = [s for s in own if s is not self.val] + extra
+        # line the recordings up to one reference per eye (held out too: live tracking lines it up the same way)
+        self.slip_refs, self.slip_offsets = self.align(own + extra)
         # eye crop, from the training recordings only
         if a.crop == "full":
             self.crop = None
@@ -380,6 +412,23 @@ class Trainer:
         sides = [s for s in (self._crop_side(e) for e in self.data.EYES) if s]
         self.pupil_px = float(np.mean(sides)) if sides else None
         return True
+
+    def align(self, sessions):
+        """slip.align_sessions over every recording; sets each Session's slip_offset. ({eye: Reference}, offsets)."""
+        from . import slip
+        self.status("loading", "Lining up the recordings...")
+        refs, offsets = slip.align_sessions(sessions, log=lambda s: None)
+        moved = 0
+        for s in sessions:
+            s.slip_offset = dict(offsets.get(s.name, {}))
+            parts = [f"{e} {dx:+d}, {dy:+d} px" for e, (dx, dy) in sorted(s.slip_offset.items()) if dx or dy]
+            if parts:
+                moved += 1
+                self.say(f"Lined up {s.name}: " + ", ".join(parts) + ".")
+        self.say(f"Lined up {len(sessions)} recordings to one eye position ({moved} moved"
+                 + (f"; no reference for the {' or '.join(e for e in self.data.EYES if e not in refs)} eye" if len(refs) < 2 else "")
+                 + ").")
+        return refs, offsets
 
     # ------------------------------------------------------------------ screening: prompts where the eye wasn't on the dot
     def screen(self, sessions):
@@ -461,6 +510,7 @@ class Trainer:
         Yd = torch.from_numpy(Y).to(self.device)
         Ed = torch.from_numpy(Y[:, 5].astype(np.float32)).to(self.device)
         w = sample_weights(Y)
+        gwd = torch.from_numpy(gaze_weights(Y, w) if self.args.gaze_balance == "on" else np.ones(len(Y), np.float32)).to(self.device)
         amp = self.device.type == "cuda"
         Ev = Yv[:, 5].astype(np.float32) if Yv is not None else None
         best = (None, None, None, 0)       # score, state, metrics, epoch
@@ -485,7 +535,7 @@ class Trainer:
                     yb[:, 11:13] = move_pupils(torch, yb[:, 11:13], theta)
                 with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=amp):
                     out = net(to_net(torch, xb, Ed[it]))
-                loss = loss_fn(torch, F, tuple(o.float() for o in out), yb, self.model_mod.GAZE_SCALE_DEG, cfg)
+                loss = loss_fn(torch, F, tuple(o.float() for o in out), yb, self.model_mod.GAZE_SCALE_DEG, cfg, gwd[it])
                 if not torch.isfinite(loss):
                     continue
                 opt.zero_grad(set_to_none=True)
@@ -553,7 +603,21 @@ class Trainer:
                 crop = {e: tuple(c[e]) for e in ("left", "right")} if c else None
             opts = {"squint_open": self.cfg["squint_open"], "wink_onset": self.cfg["wink_onset"],
                     "squint_gaze": self.cfg["squint_gaze"], "blink_labels": self.args.blinks == "on"}
-            X, Y, G = self.val.load(size, crop, opts)
+            # the current model's crop moves by where the held-out face sits from ITS reference (none: not moved)
+            from . import slip
+            refs = {e: slip.Reference.from_json(j) for e, j in (meta.get("slip_reference") or {}).items()}
+            mine = self.val.slip_offset
+            self.val.slip_offset = {}
+            means = slip.session_means([self.val]).get(self.val.name, {}) if any(refs.values()) else {}
+            for e, ref in refs.items():
+                if ref is not None and e in means and means[e].shape == ref.shape:
+                    dx, dy, peak = ref.measure(means[e])
+                    if peak >= slip.PEAK_MIN:
+                        self.val.slip_offset[e] = (int(round(dx)), int(round(dy)))
+            try:
+                X, Y, G = self.val.load(size, crop, opts)
+            finally:
+                self.val.slip_offset = mine
             self.mask_left_out(self.val.name, Y, G)
             outs = []
             for i in range(0, len(X), 256):
@@ -638,7 +702,7 @@ class Trainer:
                 if E2:
                     self.say("Stop requested.")
             info.update({"train_images": int(n_train), "epoch": int(epochs_done)})
-            self.export.export(final, self.out, self.cfg, self.crop, self.frame, m1, info)
+            self.export.export(final, self.out, self.cfg, self.crop, self.frame, m1, info, self.slip_refs, self.slip_offsets)
             torch.save({"model": final.state_dict(), "cfg": self.cfg, "crop": self.crop}, self.out / "facet_checkpoint.pt")
             saved = True
             self.say("Saved model.onnx (live tracking picks it up automatically).")
@@ -672,6 +736,7 @@ def main(argv=None):
     ap.add_argument("--marks", default="", help=argparse.SUPPRESS)     # read <marks>\<session>\labels_manual.json instead
     ap.add_argument("--pupil-weight", type=float, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--couple", type=float, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--gaze-balance", choices=["on", "off"], default="on", help=argparse.SUPPRESS)   # gaze_weights (off: before)
     ap.add_argument("--screen", choices=["on", "off"], default="on",
                     help="leave out the gaze of prompts where the eye wasn't on the dot (default on)")
     ap.add_argument("--blinks", choices=["on", "off"], default="on",

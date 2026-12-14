@@ -414,7 +414,7 @@ class PhaseModel:
     def __getattr__(self, name):
         return getattr(self.real, name)
 
-    def predict(self, grays):
+    def predict(self, grays, offsets=None):
         o = self.OPEN.get(self.phase, (0.95, 0.95))
         g = {"left": (6.0, -3.0), "right": (2.0, -3.0)}
         return {e: SR(o[i], squint=0.1, wide=0.05, yaw=g[e][0], pitch=g[e][1])
