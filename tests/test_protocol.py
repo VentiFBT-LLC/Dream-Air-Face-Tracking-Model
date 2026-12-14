@@ -38,11 +38,12 @@ def full_session():
     breaks = [s for s in steps if s.kind == "message" and s.phase != "done"]
     total = P.total_seconds(steps)
     prompt_s = total - sum(s.duration for s in breaks)
-    check(near(prompt_s, 401.8, 1e-6),
-          f"the full session is {prompt_s:.1f} s of prompts: 35 dots and 20 outer dots at 2.2 s, a 20 s moving dot, "
-          "20 eyelid holds and 4 winks at 6.5 s, 5 slow ramps at 11 s, 3 x 9 s of blinking, 9 check dots, 3 s 'done'")
-    check(near(total, 401.8 + P.INTRO_S + 7 * P.BREAK_S, 1e-6),
-          f"with the timed start and 7 breaks: {total:.1f} s ({total / 60:.1f} minutes)")
+    check(near(prompt_s, 449.0, 1e-6),
+          f"the full session is {prompt_s:.1f} s of prompts: 35 dots, 20 outer dots and 16 dots near the centre at 2.2 s, "
+          "a 20 s and a 12 s moving dot, 20 eyelid holds and 4 winks at 6.5 s, 5 slow ramps at 11 s, 3 x 9 s of blinking, "
+          "9 check dots, 3 s 'done'")
+    check(near(total, 449.0 + P.INTRO_S + 8 * P.BREAK_S, 1e-6),
+          f"with the timed start and 8 breaks: {total:.1f} s ({total / 60:.1f} minutes)")
 
     grid, edge, chk = of("grid"), of("grid_edge"), of("grid_check")
     timing = all(s.kind == "fixation" and near(s.settle, 0.7) and near(s.duration - s.settle, 1.5) and s.shrink_dot
@@ -55,6 +56,24 @@ def full_session():
     check(len(chk) == 9 and sorted({round(s.target[0], 9) for s in chk}) == [-20, 0, 20]
           and sorted({round(s.target[1], 9) for s in chk}) == [-15, 0, 15], "the check dots: 3x3 within +-20 by +-15 deg")
 
+    # the dots near the centre and the small moving dot: the recordings had no gaze 3-8 deg out, a dead zone round (0, 0)
+    inner = of("grid_inner")
+    rings = {}
+    for s in inner:
+        rings.setdefault(round(math.hypot(*s.target), 6), set()).add(round(math.atan2(s.target[1], s.target[0]) / (math.pi / 4)) % 8)
+    check(len(inner) == 16 and sorted(rings) == [4.0, 7.0] and all(len(d) == 8 for d in rings.values())
+          and all(s.kind == "fixation" and near(s.settle, 0.7) and near(s.duration - s.settle, 1.5) and s.shrink_dot
+                  for s in inner),
+          "dots near the centre: 8 directions on rings 4 and 7 deg out, 0.7 s to get there and 1.5 s recorded")
+    pur = of("pursuit")
+    small = [pur[1].path(i * pur[1].duration / 1200) for i in range(1200)] if len(pur) == 2 else [(99.0, 99.0)]
+    check(len(pur) == 2 and near(pur[0].duration, 20) and near(pur[1].duration, 12)
+          and all(abs(y) <= 8 + 1e-9 and abs(p) <= 7 + 1e-9 for y, p in small)
+          and max(abs(y) for y, _ in small) > 7 and max(abs(p) for _, p in small) > 6
+          and sum(1 for y, p in small if 3 <= math.hypot(y, p) <= 8) > 480,
+          "the moving dot twice: 20 s over the grid, then 12 s within +-8 by +-7 deg, over 40 % of it 3-8 deg from the "
+          "centre")
+
     def first(pred):
         return next(i for i, s in enumerate(steps) if pred(s))
 
@@ -62,11 +81,13 @@ def full_session():
         return max(i for i, s in enumerate(steps) if pred(s))
 
     check(last(lambda s: s.phase == "grid") < first(lambda s: s.phase == "grid_edge")
-          and last(lambda s: s.phase == "grid_edge") < first(lambda s: s.phase == "pursuit")
+          and last(lambda s: s.phase == "grid_edge") < first(lambda s: s.phase == "grid_inner")
+          and last(lambda s: s.phase == "grid_inner") < first(lambda s: s.phase == "pursuit")
           and first(lambda s: s.phase == "pursuit") < first(lambda s: s.kind == "eyelid")
           and first(lambda s: s.phase == "grid_check") > last(lambda s: s.kind in ("eyelid", "ramp"))
           and steps[-1].phase == "done",
-          "in order: the dots, the outer dots, the moving dot, the eyelid prompts, the check dots, done")
+          "in order: the dots, the outer dots, the dots near the centre, the moving dot, the eyelid prompts, the check dots, "
+          "done")
 
     winks = of("wink_left") + of("wink_right")
     check(len(of("wink_left")) == 2 and len(of("wink_right")) == 2
@@ -127,13 +148,15 @@ def full_session():
     for i, s in enumerate(steps):
         idx.setdefault(s.phase if s.kind != "eyelid" and s.kind != "ramp" else s.kind, i)
     no_two = all(not (steps[i].kind == "message" and steps[i - 1].kind == "message") for i in range(1, len(steps)))
-    check(steps[0].phase == "intro" and near(steps[0].duration, P.INTRO_S) and len(breaks) == 8 and no_two
+    check(steps[0].phase == "intro" and near(steps[0].duration, P.INTRO_S) and len(breaks) == 9 and no_two
           and all(not s.record and near(s.duration, P.BREAK_S) for s in breaks[1:])
           and steps[idx["grid"] + 18].kind == "message" and steps[idx["grid_edge"] - 1].kind == "message"
+          and steps[idx["grid_inner"] - 1].kind == "message"
           and steps[idx["pursuit"] - 1].kind == "message" and steps[idx["eyelid"] - 1].kind == "message"
           and steps[idx["ramp"] - 1].kind == "message" and steps[idx["grid_check"] - 1].kind == "message",
-          "a timed start and 7 timed breaks, never two in a row: halfway through the dots, before the outer dots, the "
-          "moving dot, the eyelid holds, halfway through them, the slow movements and the check dots")
+          "a timed start and 8 timed breaks, never two in a row: halfway through the dots, before the outer dots, the "
+          "dots near the centre, the moving dot, the eyelid holds, halfway through them, the slow movements and the "
+          "check dots")
 
     phases = {s.phase for s in steps if s.record}
     check(phases <= set(PHASES) and phases <= set(P.NICE),
@@ -179,9 +202,10 @@ def quick_session(full_total):
     qe = [s for s in quick if s.kind in ("eyelid", "ramp")]
     count = lambda ph: sum(1 for s in quick if s.phase == ph)  # noqa: E731
     total = P.total_seconds(quick)
-    check(count("grid") == 9 and count("grid_edge") == 8 and count("grid_check") == 9 and len(qe) == 16
-          and len({s.phase for s in qe}) == 16 and total < full_total / 2,
-          f"the short test session: a 3x3 grid and its 8 outer dots, one of each of the 16 eyelid prompts ({total:.0f} s)")
+    check(count("grid") == 9 and count("grid_edge") == 8 and count("grid_inner") == 8 and count("grid_check") == 9
+          and len(qe) == 16 and len({s.phase for s in qe}) == 16 and total < full_total / 2,
+          f"the short test session: a 3x3 grid, its 8 outer dots and 8 dots near the centre, one of each of the 16 "
+          f"eyelid prompts ({total:.0f} s)")
 
 
 def topups():
@@ -192,16 +216,18 @@ def topups():
 
     t1 = P.build_topup(rc, ["grid_edge", "wink_left"], random.Random(3))
     c1 = lambda ph: sum(1 for s in t1 if s.phase == ph)  # noqa: E731
-    check(c1("grid_edge") == 20 and not any(s.phase == "grid" or s.kind == "pursuit" for s in t1) and c1("wink_left") == 2
+    check(c1("grid_edge") == 20 and not any(s.phase in ("grid", "grid_inner") or s.kind == "pursuit" for s in t1)
+          and c1("wink_left") == 2
           and c1("wink_right") == 0 and c1("open_relaxed") == 1 and c1("grid_check") == 9
           and t1[0].text.startswith("Top-up session: looking far out, left wink.") and no_two(t1),
           "top-up for weak outer dots and left winks: the 20 outer dots again, both left winks, a relaxed hold, the check dots")
     t2 = P.build_topup(rc, ["grid", "squint", "closed", "brow_up"], random.Random(4))
     c2 = lambda ph: sum(1 for s in t2 if s.phase == ph)  # noqa: E731
-    check(c2("grid") == 20 and sum(1 for s in t2 if s.kind == "pursuit") == 1 and c2("grid_edge") == 0
-          and c2("squint") == 5 and c2("closed") == 2 and not any(s.phase.startswith("brow") for s in t2) and no_two(t2),
-          "top-up for weak gaze, squint and closed eyes (eyebrow prompts off): a 5x4 grid and the moving dot, "
-          "the five squints, both closed holds")
+    check(c2("grid") == 20 and c2("grid_inner") == 16 and sum(1 for s in t2 if s.kind == "pursuit") == 2
+          and c2("grid_edge") == 0 and c2("squint") == 5 and c2("closed") == 2
+          and not any(s.phase.startswith("brow") for s in t2) and no_two(t2),
+          "top-up for weak gaze, squint and closed eyes (eyebrow prompts off): a 5x4 grid, the dots near the centre, "
+          "both moving dots, the five squints, both closed holds")
     t3 = P.build_topup(rc, [], random.Random(5))
     c3 = lambda ph: sum(1 for s in t3 if s.phase == ph)  # noqa: E731
     check(c3("grid") == 20 and c3("squint") == 5 and c3("wide") == 5, "top-up with nothing weak: gaze, squint and wide")

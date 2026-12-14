@@ -179,6 +179,43 @@ def check_augment_moves_pupils(torch, F, train):
     return None
 
 
+def check_gaze_weights(torch, F, train):
+    """gaze_weights caps a spot that holds most of the gaze at GAZE_CAP_MULT times the 90th-percentile spot and leaves
+    the rest at 1; with all weights 1 the gaze loss is the old one (half the mean nll, 10 times the mean smooth L1)."""
+    rng = np.random.default_rng(7)
+    spots = [(y, p) for y in range(-25, 26, 5) for p in range(-20, 21, 5) if (y, p) != (0, 0)]
+    Y = np.full((1000 + 10 * len(spots) + 50, 14), np.nan, np.float32)
+    Y[:, 6] = 1.0
+    Y[:1000, :2] = rng.uniform(0.2, 2.3, (1000, 2))                      # the centre prompts, all in one spot
+    Y[1000:1000 + 10 * len(spots), :2] = np.repeat(np.array(spots, np.float32) + 1.0, 10, axis=0)
+    Y[-50:, 6] = 0.0                                                     # no gaze label
+    w = np.full(len(Y), 1.0 / len(Y))
+    gw = train.gaze_weights(Y, w)
+    share = lambda m: float((w * gw)[m].sum() / (w * gw)[Y[:, 6] > 0.5].sum())  # noqa: E731
+    centre, other = np.arange(len(Y)) < 1000, (np.arange(len(Y)) >= 1000) & (Y[:, 6] > 0.5)
+    want = train.GAZE_CAP_MULT * 10 / (1000 + 10 * len(spots))           # every other spot is the 90th percentile
+    got = float((w * gw)[centre].sum() / w[Y[:, 6] > 0.5].sum())
+    if not (np.allclose(gw[centre], gw[0]) and gw[0] < 0.1 and abs(got - want) < 1e-6 and (gw[other] == 1).all()
+            and (gw[-50:] == 1).all()):
+        return f"gaze_weights: the centre spot kept {share(centre):.0%} of the gaze (weight {gw[0]:.3f}), others {gw[other].min():.3f}"
+    torch.manual_seed(3)
+    n = 64
+    out = [torch.randn(n, 2), torch.randn(n, 2) * 0.3] + [torch.rand(n, 1) for _ in range(5)]
+    y = torch.full((n, 14), float("nan"))
+    y[:, :2] = torch.randn(n, 2) * 15
+    y[:, 6] = (torch.rand(n) > 0.2).float()
+    y[:, 2] = torch.rand(n)
+    a = train.loss_fn(torch, F, out, y, 30.0)
+    b = train.loss_fn(torch, F, out, y, 30.0, gw=torch.ones(n))
+    gm = y[:, 6] > 0.5
+    g, t, lv = out[0][gm], y[gm, :2] / 30.0, out[1][gm]
+    old = 0.5 * (0.5 * ((g - t) ** 2 * torch.exp(-lv) + lv)).mean() + 10.0 * F.smooth_l1_loss(g, t, beta=0.05) \
+        + 3.0 * F.smooth_l1_loss(out[2][:, 0], y[:, 2], beta=0.1)
+    if not (abs(float(a - old)) < 1e-5 and abs(float(b - old)) < 1e-5):
+        return f"the gaze loss with all weights 1 is {float(a):.6f} / {float(b):.6f}, before it was {float(old):.6f}"
+    return None
+
+
 def slip_scene(cv2, rng, dx, dy, openness=1.0):
     """A synthetic eye picture with the face moved by (dx, dy) px and two camera-fixed LED spots that stay put."""
     from . import slip
@@ -253,7 +290,8 @@ def main():
         why = check_slip(cv2, data) \
             or check_marks(data, tmp / "sessions" / "2026-01-01_00-00-00", made[0][0]) \
             or check_blinks(data, tmp / "sessions" / "2026-01-01_00-00-00", made[0][1]) \
-            or check_augment_moves_pupils(torch, torch.nn.functional, train)
+            or check_augment_moves_pupils(torch, torch.nn.functional, train) \
+            or check_gaze_weights(torch, torch.nn.functional, train)
         if why:
             print(f"FAIL: {why}")
             return 1

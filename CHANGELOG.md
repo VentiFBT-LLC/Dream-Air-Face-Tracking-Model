@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## Build 32 (app 0.6.0)
+
+Steadier gaze when the headset shifts on your face, and no more dead zone around the centre. **After updating, record a
+new session (or a top-up) and retrain.** Older models still load.
 
 - **Follow headset slips** (on by default, next to Keep gaze aligned): when the headset slides on your face, live
   tracking moves the part of each camera picture the model reads to follow your eye. Before, a slip of a few pixels
@@ -11,6 +14,16 @@
   after live tracking starts and after each Quick calibrate or Recentre gaze.
 - HEADSET MOVED now shows only when the headset moved too far to follow, or the eye can't be found for 5 seconds.
 - `slip_warn_px` is gone from config.json; `slip_follow` turns the new following on or off.
+- **No more dead zone around the centre.** Small eye movements near straight ahead could stick to the centre. The
+  recordings had almost no gaze 3–8° from the centre (the nearest dots were 8° and 10° out), while every eyelid,
+  squint, wink and blink prompt sits on the centre dot, so the centre carried 41 % of what training learnt about gaze.
+  - Training now limits how much any one spot of gaze counts, so the centre no longer outweighs everything else. The
+    eyelid, squint and wide prompts still count in full for those.
+  - The full session and top-ups add 16 dots 4° and 7° from the centre and a small moving dot through the centre (the
+    full session is now about 8 minutes).
+  - On real recordings, retrained: gaze error within 10° of the centre fell from 3.3° to 1.3°.
+  - **Record a new session, or a top-up, and retrain.** Retraining on older recordings uses the new limit, but
+    can't add the missing directions.
 
 ## Build 31 (app 0.5.0)
 
