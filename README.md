@@ -70,7 +70,7 @@ Open `App\DreamAirEyeTracking.exe`. The camera previews at the top must show you
 (a red warning appears if they don't). The app has three tabs.
 
 ### Record
-Press **Record session**, put the headset on and follow the voice and on-screen prompts (about 7.5 minutes).
+Press **Record session**, put the headset on and follow the voice and on-screen prompts (about 8 minutes).
 The prompts move with your head, so a small head movement doesn't spoil the recording. You'll look at dots,
 follow a moving dot, then close, half-close, squint and widen your eyes while looking around. For the in-between
 eyelid prompts, a picture shows how far to close (three-quarters, half, a quarter open). For the slow blink a tone
@@ -128,7 +128,7 @@ each one was last done.
 
 ## Making it better over time
 
-- **Record → Top-up session (about 2 min)** records extra practice on whatever the model is currently worst at,
+- **Record → Top-up session (about 3 min)** records extra practice on whatever the model is currently worst at,
   for example squinting while looking sideways. Record one, then let it train.
 - More sessions (from different days and headset positions) generally means steadier tracking.
 

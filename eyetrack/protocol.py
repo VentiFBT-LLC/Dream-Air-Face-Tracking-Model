@@ -178,19 +178,42 @@ def outer_ring(rc, rng, tag="grid_edge"):
     return fixations(rc, pts, tag)
 
 
+# the rings of inner_ring: degrees from the centre
+INNER_RADII_DEG = (4.0, 7.0)
+
+
+def inner_ring(rc, rng, radii_deg=None, tag="grid_inner"):
+    """Dots near the centre, 8 directions on each ring (INNER_RADII_DEG), shuffled. The grid's nearest dots are 8.3 and
+    10 degrees out while every eyelid prompt is at the centre dot, so real recordings held 41 % of their gaze labels
+    within 3 degrees of the centre and nothing at all 3 to 8 degrees out: the model pulled small looks away from the
+    centre back onto it, a dead zone around (0, 0)."""
+    pts = [(round(r * math.cos(k * math.pi / 4), 9), round(r * math.sin(k * math.pi / 4), 9))
+           for r in (radii_deg or INNER_RADII_DEG) for k in range(8)]
+    rng.shuffle(pts)
+    return fixations(rc, pts, tag)
+
+
+def inner_pursuit(seconds):
+    """The moving dot again, small (+-8 by +-7 degrees) and through the centre, for the same reason as inner_ring."""
+    return _pursuit_path(seconds, 8.0, 7.0)
+
+
 def check_grid(rc, rng):
     """The check dots: 3x3 within the check range."""
     return gaze_grid(rc, rng, 3, 3, "grid_check", setting(rc, "check_yaw_deg"), setting(rc, "check_pitch_deg"))
 
 
 def pursuit(rc, seconds=None):
-    ay, ap = setting(rc, "grid_yaw_deg") * 0.9, setting(rc, "grid_pitch_deg") * 0.9
+    return _pursuit_path(seconds or setting(rc, "pursuit_seconds"),
+                         setting(rc, "grid_yaw_deg") * 0.9, setting(rc, "grid_pitch_deg") * 0.9)
 
+
+def _pursuit_path(seconds, ay, ap):
     def path(t):
         k = min(1.0, t / 1.0)  # ease in over the first second
         return (k * ay * math.sin(2 * math.pi * 0.11 * t), k * ap * math.sin(2 * math.pi * 0.17 * t + 0.5))
 
-    return [Step(kind="pursuit", phase="pursuit", duration=seconds or setting(rc, "pursuit_seconds"), settle=1.5,
+    return [Step(kind="pursuit", phase="pursuit", duration=seconds, settle=1.5,
                  text="Follow the dot with your eyes.", path=path, openness_l=1.0, openness_r=1.0)]
 
 
@@ -342,10 +365,11 @@ def rest(next_part):
 
 
 def build_protocol(rc, quick=False, rng=None):
-    """The full session (about 7.5 minutes), or the short test version.
+    """The full session (about 8 minutes), or the short test version.
 
-    The dots in two halves, the outer ring again, the moving dot, the eyelid holds in two halves, the slow
-    ramps and normal blinking, then the 3x3 check dots, with a short break between the parts.
+    The dots in two halves, the outer ring again, the dots near the centre, the moving dot (large, then small through
+    the centre), the eyelid holds in two halves, the slow ramps and normal blinking, then the 3x3 check dots, with a
+    short break between the parts.
     """
     rng = rng or random.Random(rc.get("seed"))
     if quick:  # short version for testing the setup
@@ -362,8 +386,11 @@ def build_protocol(rc, quick=False, rng=None):
     steps += grid[half:]
     steps.append(rest("the outer dots again."))
     steps += outer_ring(rc, rng)
+    steps.append(rest("dots near the centre."))
+    steps += inner_ring(rc, rng, (5.5,) if quick else None)
     steps.append(rest("follow a moving dot."))
     steps += pursuit(rc)
+    steps += inner_pursuit(6.0 if quick else 12.0)
     steps.append(pause("break", "Next: eyelid prompts.\nWhen your eyes are closed, listen for the beeps."))
     block = eyelid_block(rc, rng)
     if quick:  # one of each kind of prompt
@@ -389,8 +416,9 @@ def total_seconds(steps):
     return sum(s.duration for s in steps)
 
 
-GAZE_PHASES = {"grid", "grid_edge", "grid_check", "pursuit", "look_down_open", "look_up_open"}
-NICE = {"grid": "looking around", "grid_edge": "looking far out", "grid_check": "looking around",
+GAZE_PHASES = {"grid", "grid_edge", "grid_inner", "grid_check", "pursuit", "look_down_open", "look_up_open"}
+NICE = {"grid": "looking around", "grid_edge": "looking far out", "grid_inner": "looking near the centre",
+        "grid_check": "looking around",
         "pursuit": "following a moving dot", "look_down_open": "looking down", "look_up_open": "looking up",
         "squint": "squint", "wide": "wide", "brow_up": "eyebrows up", "brow_down": "frown", "closed": "closed eyes",
         "closed_tight": "tight closed eyes", "half_closed": "half-closed eyes", "wink_left": "left wink",
@@ -402,8 +430,9 @@ NICE = {"grid": "looking around", "grid_edge": "looking far out", "grid_check": 
 def build_topup(rc, weak_phases, rng=None):
     """A short session that practises only what the model is still worst at (model_meta.json weak_phases).
 
-    A 5x4 grid and the moving dot for weak gaze, the outer ring again when the edge is weak, and the weak
-    eyelid prompts (winks two per side), with a relaxed hold so the model doesn't drift toward the weak ones.
+    A 5x4 grid, the dots near the centre and the moving dot (large and small) for weak gaze, the outer ring again
+    when the edge is weak, and the weak eyelid prompts (winks two per side), with a relaxed hold so the model doesn't
+    drift toward the weak ones.
     """
     rng = rng or random.Random()
     brows = {"brow_up", "brow_down", "slow_brow"}
@@ -414,7 +443,9 @@ def build_topup(rc, weak_phases, rng=None):
                    f"Top up session. {names}. Put the headset on the way it normally sits.", seconds=INTRO_S)]
     if any(p != "grid_edge" and p in GAZE_PHASES for p in weak):
         steps += gaze_grid(rc, rng, cols=5, rows=4)
+        steps += inner_ring(rc, rng)
         steps += pursuit(rc, 12.0)
+        steps += inner_pursuit(12.0)
     if "grid_edge" in weak:
         if len(steps) > 1:
             steps.append(rest("the outer dots."))

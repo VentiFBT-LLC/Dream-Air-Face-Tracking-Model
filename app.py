@@ -217,7 +217,7 @@ class App:
         self.rec_btn.grid(row=3, column=0, sticky="w", padx=6, pady=6)
         self.rec_state = ttk.Label(t, text="")
         self.rec_state.grid(row=3, column=1, sticky="w", padx=6)
-        self.topup_btn = ttk.Button(t, text="Top-up session (about 2 min)", command=self.start_topup)
+        self.topup_btn = ttk.Button(t, text="Top-up session (about 3 min)", command=self.start_topup)
         self.topup_btn.grid(row=5, column=0, sticky="w", padx=6, pady=2)
         self.topup_lbl = ttk.Label(t, text="", wraplength=560, justify="left")
         self.topup_lbl.grid(row=5, column=1, sticky="w", padx=6)

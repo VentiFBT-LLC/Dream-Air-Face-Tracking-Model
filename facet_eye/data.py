@@ -44,9 +44,10 @@ NCOL = 14
 YAW, PITCH, OPEN, SQUINT, WIDE, EYE, GAZE_OK, PHASE, BROW_UP, BROW_DOWN, ONSET, PUP_X, PUP_Y, PUP_VIS = range(NCOL)
 PHASES = ["other", "grid", "grid_check", "pursuit", "open_relaxed", "closed", "closed_tight", "half_closed",
           "wink_left", "wink_right", "look_down_open", "look_up_open", "squint", "wide", "brow_up", "brow_down",
-          "slow_blink", "slow_squint", "slow_wide", "slow_brow", "blink_natural", "play", "grid_edge", "lid_75", "lid_25"]
+          "slow_blink", "slow_squint", "slow_wide", "slow_brow", "blink_natural", "play", "grid_edge", "lid_75", "lid_25",
+          "grid_inner"]
 PHASE_ID = {p: i for i, p in enumerate(PHASES)}
-FIXATION = (PHASE_ID["grid"], PHASE_ID["grid_check"], PHASE_ID["grid_edge"])
+FIXATION = (PHASE_ID["grid"], PHASE_ID["grid_check"], PHASE_ID["grid_edge"], PHASE_ID["grid_inner"])
 LABEL_VERSION = 2       # sessions at this meta.json config "label_version" or later carry every label in their steps
 
 SQUINT_OPEN = 0.6       # openness of a full squint: the calibration's squint floor (Facet's EyeCalibration.SquintFloorMin), well above the 0.35 blink threshold
@@ -59,7 +60,7 @@ DEFAULT_CROP = {"left": (0.0, 0.0, 0.68, 0.68), "right": (0.32, 0.0, 1.0, 0.68)}
 
 # pupil marks (labels_manual.json): how one mark is spread to the frames around it
 MANUAL_FILE = "labels_manual.json"
-PUPIL_FIXATION = ("grid", "grid_check", "grid_edge", "look_up_open", "look_down_open")   # one mark labels its step
+PUPIL_FIXATION = ("grid", "grid_check", "grid_edge", "grid_inner", "look_up_open", "look_down_open")   # one mark labels its step
 PUPIL_PURSUIT = ("pursuit",)          # marks are interpolated in time
 PROPAGATE_S = 3.0       # fixation: a mark labels the frames of its step (after the settle) up to this far from it in time
 PURSUIT_GAP_S = 1.0     # pursuit: two marks at most this far apart are interpolated
