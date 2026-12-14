@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## Build 32 (app 0.6.0)
+
+Steadier gaze when the headset shifts on your face, and no more dead zone around the centre. **After updating, record a
+new session (or a top-up) and retrain.** Older models still load.
 
 - **Follow headset slips** (on by default, next to Keep gaze aligned): when the headset slides on your face, live
   tracking moves the part of each camera picture the model reads to follow your eye. Before, a slip of a few pixels
