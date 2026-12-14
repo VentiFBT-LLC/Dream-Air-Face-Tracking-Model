@@ -1,7 +1,8 @@
 """Live tracking: calibration.json (Facet's sections and an old build-30 file), the post-processing (each eye on its own,
 the outlier gate, borrowing, blinks, winks and the wink guard, the close-below cap, fused mode), keep gaze aligned, the
-quick calibration's fit, the model loader (facet-eye v3 crop and pupil output, older models, the worse-model guard) and
-a LiveTracker against the fake eye stream with a tiny model exported here.
+quick calibration's fit, the model loader (facet-eye v3 crop and pupil output, older models, the worse-model guard),
+a LiveTracker against the fake eye stream with a tiny model exported here, and the headset slip follower through a
+LiveTracker on a still eye picture moved about.
 
 Ported from Facet's tests (tests/AppTests EyeSectionsTests.cs, EyeIndependentTests.cs, EyeOutputTests.cs,
 EyeProtocolTests.cs, EyeFacetModelTests.cs).
@@ -29,7 +30,7 @@ from eyetrack.autocal import AutoAlign  # noqa: E402
 from eyetrack.calibration import WINK_OPEN_ABOVE_DEFAULT, EyeCal, EyeCalibration, SQUINT_FLOOR_MIN  # noqa: E402
 from eyetrack.config import DEFAULTS  # noqa: E402
 from eyetrack.live import (CLOSE_BELOW_MAX, InputSpec, LidFilter, LiveTracker, PostProcessor, Predictor,  # noqa: E402
-                           QuickCalibration, certainty, to_etvr)
+                           QuickCalibration, certainty, slip_text, to_etvr)
 
 NAN = float("nan")
 TMP = Path(tempfile.mkdtemp(prefix="test_live_"))
@@ -641,7 +642,7 @@ def test_tracker():
         state, raw, fps = tr.snapshot()
         keys = {"left_yaw", "left_pitch", "right_yaw", "right_pitch", "vergence", "open_l", "open_r", "squint_l", "squint_r",
                 "wide_l", "wide_r", "brow_up_l", "brow_up_r", "brow_down_l", "brow_down_r", "pupil_l", "pupil_r", "conf_l",
-                "conf_r", "align_yaw", "align_pitch"}
+                "conf_r", "align_yaw", "align_pitch", "slip_px", "slip_l", "slip_r", "slip_state", "headset_moved"}
         check(len(calls) >= 30 and all(t2 > t1 for (_, t1), (_, t2) in zip(calls, calls[1:])) and keys <= set(state)
               and fps > 0 and state["align_phase"] == AutoAlign.REALIGN,
               f"the tracker runs on the fake stream with a tiny model: {len(calls)} predictions, listener called, the output keys "
@@ -673,11 +674,159 @@ def test_tracker():
         rx_mod.close()
 
 
+class StillReader:
+    """A stand-in for one eye's LatestFrameReader: a new frame 60 times a second, always the JPEG in .jpeg."""
+
+    def __init__(self, jpeg):
+        self.jpeg = jpeg
+        self.t0 = time.perf_counter()
+
+    def get_latest(self):
+        seq = int((time.perf_counter() - self.t0) * 60) + 1
+        return seq, self.t0 + seq / 60, self.jpeg
+
+
+def test_slip_follow():
+    import cv2
+    import numpy as np
+    from eyetrack.fake_stream import render_eye
+    from facet_eye import slip
+    from facet_eye.data import prep_eye, to_input
+    base = render_eye(0.4)                      # one still eye picture, 400 x 400
+
+    def jpeg(dx, dy):
+        return cv2.imencode(".jpg", slip.shift(base, dx, dy), [cv2.IMWRITE_JPEG_QUALITY, 98])[1].tobytes()
+    models = TMP / "slip_models"
+    export_model(models, False)
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["model"]["models_dir"] = str(models)
+    cfg["live"].update(osc_port=free_port(socket.SOCK_DGRAM), module_port=free_port(socket.SOCK_DGRAM), osc_extra_port=0)
+    readers = [StillReader(jpeg(0, 0)), StillReader(jpeg(0, 0))]
+    tr = LiveTracker(cfg, readers, log=lambda s: None)
+
+    class Spy:                                  # the running model session, keeping each input it is given
+        def __init__(self, sess):
+            self.sess, self.last = sess, None
+
+        def run(self, names, feeds):
+            self.last = feeds["input"]
+            return self.sess.run(names, feeds)
+    spy = tr.predictor.sess = Spy(tr.predictor.sess)
+    seen = []
+    predict = tr.predictor.predict
+
+    def opened(grays, offsets=None):            # the tiny model's openness means nothing: the eyes read open
+        raw = predict(grays, offsets)
+        seen.append((grays, offsets, spy.last))
+        for v in raw.values():
+            v["open"] = 1.0
+        return raw
+    tr.predictor.predict = opened
+
+    def wait_for(pred, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            st = tr.snapshot()[0]
+            if st and pred(st):
+                return st
+            time.sleep(0.03)
+        return tr.snapshot()[0]
+
+    def near(off, want):
+        return math.hypot(off[0] - want[0], off[1] - want[1]) <= slip.DEADBAND_PX + 0.5
+    t_start = time.perf_counter()
+    tr.start()
+    try:
+        st = wait_for(lambda s: s.get("slip_state") == "capturing", 10)
+        took = time.perf_counter() - t_start
+        check(st.get("slip_state") == "capturing" and 1.8 <= took <= 4.0 and st["slip_l"] == (0, 0)
+              and slip_text(st) == "headset slip: no reference yet",
+              f"no trained reference: a live one is taken by itself {took:.1f} s after start")
+        st = wait_for(lambda s: s.get("slip_state") == "following", 10)
+        check(st.get("slip_state") == "following" and tr.slip["left"].reference is not None
+              and not tr.slip["left"].trained and st["slip_px"] == 0 and not st["headset_moved"],
+              "the live reference is taken from the open frames, following starts at offset 0")
+        shift = (10, -6)
+        for r in readers:
+            r.jpeg = jpeg(*shift)
+        st = wait_for(lambda s: near(s["slip_l"], shift) and near(s["slip_r"], shift), 10)
+        check(near(st["slip_l"], shift) and near(st["slip_r"], shift) and not st["headset_moved"]
+              and abs(st["slip_px"] - max(math.hypot(*st["slip_l"]), math.hypot(*st["slip_r"]))) < 1e-9,
+              f"the eye picture moved by {shift} px: the crop follows to {st['slip_l']} / {st['slip_r']}")
+        grays, offsets, x = seen[-1]
+        crop = tr.predictor.meta["crop"]
+
+        def model_input(offs):
+            return to_input(np.stack([prep_eye(grays[e], e, 48, rect=crop[e], offset=offs.get(e)) for e in ("left", "right")]),
+                            [0.0, 1.0])
+        check(offsets is not None and offsets["left"] != (0, 0) and np.array_equal(x, model_input(offsets))
+              and not np.array_equal(x, model_input({})),
+              f"the model's input is each eye's crop moved by its offset {offsets['left']} / {offsets['right']} "
+              "(prep_eye with offset)")
+        check(slip_text({"slip_l": (12, 3), "slip_r": (0, -4)})
+              == "following a headset slip: left 12 px right, 3 px down; right 4 px up"
+              and slip_text({"slip_l": (0, 0), "slip_r": (0, 0), "slip_state": "following"}) == "",
+              "the status line: each eye's offset in px, nothing at (0, 0)")
+        cfg["live"]["slip_follow"] = False
+        st = wait_for(lambda s: s.get("slip_state") == "off", 5)
+        n = len(seen)
+        time.sleep(1.0)
+        st = tr.snapshot()[0]
+        check(st["slip_state"] == "off" and st["slip_l"] == (0, 0) and st["slip_px"] == 0 and not st["headset_moved"]
+              and all(o is None for _, o, _ in seen[n:]) and len(seen) > n + 10,
+              "slip_follow off: the crop stays where the model has it (offset 0) while the picture stays moved")
+        cfg["live"]["slip_follow"] = True
+        # a new model with a trained reference: the face sat at (-8, 5) in training, so the crop moves (18, -11)
+        trained = {e: slip.Reference(slip.shift(base, -8, 5)).to_json() for e in ("left", "right")}
+        meta2 = dict(tr.predictor.meta, slip_reference=trained)
+        loads = tr.predictor.loads
+        set_meta(models, meta2, time.time() + 5)
+        st = wait_for(lambda s: tr.predictor.loads > loads and near(s["slip_l"], (18, -11)), 15)
+        check(tr.predictor.loads > loads and tr.slip["left"].trained and tr.slip["right"].trained
+              and near(st["slip_l"], (18, -11)) and near(st["slip_r"], (18, -11)) and st["slip_state"] == "following",
+              f"a model reload swaps in its trained reference (model_meta.json slip_reference): the crop moves to "
+              f"{st['slip_l']}")
+        tr.capture_slip_reference()
+        time.sleep(1.0)
+        check(tr.slip["left"].trained and tr.snapshot()[0]["slip_state"] == "following",
+              "a calibration doesn't replace a trained reference")
+    finally:
+        tr.stop()
+
+    # started with a trained reference in the model: used at once, nothing captured
+    readers2 = [StillReader(jpeg(4, 7)), StillReader(jpeg(4, 7))]
+    tr2 = LiveTracker(cfg, readers2, log=lambda s: None)
+    predict2 = tr2.predictor.predict
+
+    def opened2(grays, offsets=None):
+        raw = predict2(grays, offsets)
+        for v in raw.values():
+            v["open"] = 1.0
+        return raw
+    tr2.predictor.predict = opened2
+    states = set()
+    tr2.start()
+    try:
+        end = time.time() + 10
+        st = {}
+        while time.time() < end:
+            st = tr2.snapshot()[0]
+            if st:
+                states.add(st.get("slip_state"))
+                if near(st["slip_l"], (12, 2)):
+                    break
+            time.sleep(0.03)
+        check(states == {"following"} and tr2.slip["left"].trained and near(st["slip_l"], (12, 2)),
+              f"a model with slip_reference in its meta is followed from the start without a capture ({st.get('slip_l')})")
+    finally:
+        tr2.stop()
+
+
 def main():
     try:
         for test in (test_calibration_file, test_build30_calibration, test_independent_gaze, test_independent_lids,
                      test_wink_guard, test_close_below_cap, test_fused_and_selftest, test_auto_align, test_quick_calibration,
-                     test_predictor, test_tracker):
+                     test_predictor, test_tracker, test_slip_follow):
             test()
             print(f"ok  {test.__name__}")
     finally:

@@ -50,7 +50,7 @@ def augment(torch, F, x, s=1.0, glints=0.0):
         return torch.rand(*shape, device=dev)
     ang = (r(n) - 0.5) * 2 * math.radians(7) * s
     sc = 1 + (r(n) - 0.5) * 0.16 * s
-    tx, ty = (r(n) - 0.5) * 0.12 * s, (r(n) - 0.5) * 0.12 * s
+    tx, ty = (r(n) - 0.5) * 0.18 * s, (r(n) - 0.5) * 0.18 * s    # +-0.09 grid units: the follower lags a slip, ~1-3 px off
     cos, sin = torch.cos(ang) / sc, torch.sin(ang) / sc
     theta = torch.stack([torch.stack([cos, -sin, tx], 1), torch.stack([sin, cos, ty], 1)], 1)
     x = F.grid_sample(x, F.affine_grid(theta, x.shape, align_corners=False), mode="bilinear", padding_mode="border",
@@ -317,6 +317,8 @@ class Trainer:
         full = [s for s in own if s.full]
         self.val = full[-1] if len(full) >= 2 else None
         train_sessions = [s for s in own if s is not self.val] + extra
+        # line the recordings up to one reference per eye (held out too: live tracking lines it up the same way)
+        self.slip_refs, self.slip_offsets = self.align(own + extra)
         # eye crop, from the training recordings only
         if a.crop == "full":
             self.crop = None
@@ -380,6 +382,23 @@ class Trainer:
         sides = [s for s in (self._crop_side(e) for e in self.data.EYES) if s]
         self.pupil_px = float(np.mean(sides)) if sides else None
         return True
+
+    def align(self, sessions):
+        """slip.align_sessions over every recording; sets each Session's slip_offset. ({eye: Reference}, offsets)."""
+        from . import slip
+        self.status("loading", "Lining up the recordings...")
+        refs, offsets = slip.align_sessions(sessions, log=lambda s: None)
+        moved = 0
+        for s in sessions:
+            s.slip_offset = dict(offsets.get(s.name, {}))
+            parts = [f"{e} {dx:+d}, {dy:+d} px" for e, (dx, dy) in sorted(s.slip_offset.items()) if dx or dy]
+            if parts:
+                moved += 1
+                self.say(f"Lined up {s.name}: " + ", ".join(parts) + ".")
+        self.say(f"Lined up {len(sessions)} recordings to one eye position ({moved} moved"
+                 + (f"; no reference for the {' or '.join(e for e in self.data.EYES if e not in refs)} eye" if len(refs) < 2 else "")
+                 + ").")
+        return refs, offsets
 
     # ------------------------------------------------------------------ screening: prompts where the eye wasn't on the dot
     def screen(self, sessions):
@@ -553,7 +572,21 @@ class Trainer:
                 crop = {e: tuple(c[e]) for e in ("left", "right")} if c else None
             opts = {"squint_open": self.cfg["squint_open"], "wink_onset": self.cfg["wink_onset"],
                     "squint_gaze": self.cfg["squint_gaze"], "blink_labels": self.args.blinks == "on"}
-            X, Y, G = self.val.load(size, crop, opts)
+            # the current model's crop moves by where the held-out face sits from ITS reference (none: not moved)
+            from . import slip
+            refs = {e: slip.Reference.from_json(j) for e, j in (meta.get("slip_reference") or {}).items()}
+            mine = self.val.slip_offset
+            self.val.slip_offset = {}
+            means = slip.session_means([self.val]).get(self.val.name, {}) if any(refs.values()) else {}
+            for e, ref in refs.items():
+                if ref is not None and e in means and means[e].shape == ref.shape:
+                    dx, dy, peak = ref.measure(means[e])
+                    if peak >= slip.PEAK_MIN:
+                        self.val.slip_offset[e] = (int(round(dx)), int(round(dy)))
+            try:
+                X, Y, G = self.val.load(size, crop, opts)
+            finally:
+                self.val.slip_offset = mine
             self.mask_left_out(self.val.name, Y, G)
             outs = []
             for i in range(0, len(X), 256):
@@ -638,7 +671,7 @@ class Trainer:
                 if E2:
                     self.say("Stop requested.")
             info.update({"train_images": int(n_train), "epoch": int(epochs_done)})
-            self.export.export(final, self.out, self.cfg, self.crop, self.frame, m1, info)
+            self.export.export(final, self.out, self.cfg, self.crop, self.frame, m1, info, self.slip_refs, self.slip_offsets)
             torch.save({"model": final.state_dict(), "cfg": self.cfg, "crop": self.crop}, self.out / "facet_checkpoint.pt")
             saved = True
             self.say("Saved model.onnx (live tracking picks it up automatically).")

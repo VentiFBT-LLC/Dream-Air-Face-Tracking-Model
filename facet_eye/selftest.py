@@ -179,6 +179,63 @@ def check_augment_moves_pupils(torch, F, train):
     return None
 
 
+def slip_scene(cv2, rng, dx, dy, openness=1.0):
+    """A synthetic eye picture with the face moved by (dx, dy) px and two camera-fixed LED spots that stay put."""
+    from . import slip
+    face = np.minimum(fake_eye(cv2, np.random.default_rng(7), 0, 0, openness, False), 180)   # only the LEDs saturate
+    img = slip.shift(face, dx, dy)
+    img = cv2.add(img, (rng.random(img.shape) * 12).astype(np.uint8))
+    cv2.circle(img, (40, 150), 5, 255, -1)
+    cv2.circle(img, (160, 30), 4, 255, -1)
+    return img
+
+
+def check_slip(cv2, data):
+    """slip.Reference finds a face shift (within 1 px) past fixed LED spots; SlipFollower settles on a held slip and ignores
+    closed eyes and pictures that don't match; prep_eye with an offset equals cropping an edge-padded frame."""
+    from . import slip
+    rng = np.random.default_rng(11)
+    ref = slip.Reference(np.mean([slip_scene(cv2, rng, 0, 0).astype(np.float32) for _ in range(8)], 0))
+    for dx, dy in ((0, 0), (20, 0), (-20, 0), (0, 20), (0, -20), (13, -7), (-17, 19), (5, 11)):
+        mean = np.mean([slip_scene(cv2, rng, dx, dy).astype(np.float32) for _ in range(4)], 0)
+        mx, my, peak = ref.measure(mean)
+        if abs(mx - dx) > 1 or abs(my - dy) > 1 or peak < slip.PEAK_MIN:
+            return f"slip measure: a shift of ({dx}, {dy}) px read as ({mx:+.1f}, {my:+.1f}) (match {peak:.2f})"
+    back = slip.Reference.from_json(json.loads(json.dumps(ref.to_json())))
+    if back is None or back.to_json() != ref.to_json():
+        return "slip reference does not survive to_json / from_json"
+    f = slip.SlipFollower(ref)
+    t = 0.0
+    noise = [(rng.random((200, 200)) * 255).astype(np.uint8) for _ in range(4)]
+    for k in range(60):                      # 2 s of pictures that match nothing, eye open: no move
+        f.feed(noise[k % 4], 1.0, t)
+        t += 1 / 30
+    if f.offset != (0, 0) or f.target is not None:
+        return f"slip follower moved on pictures that don't match (offset {f.offset})"
+    shut = slip_scene(cv2, rng, -18, 18, openness=0.0)
+    held = [slip_scene(cv2, rng, 12, -8) for _ in range(4)]
+    for k in range(180):                     # 6 s of a held slip, every third frame a closed eye moved elsewhere
+        if k % 3 == 2:
+            f.feed(shut, 0.1, t)
+        else:
+            f.feed(held[k % 4], 1.0, t)
+        t += 1 / 30
+    ox, oy = f.offset
+    if np.hypot(ox - 12, oy + 8) > slip.DEADBAND_PX + 0.5:
+        return f"slip follower settled at {f.offset}, not near the held slip (12, -8)"
+    frame = (rng.random((200, 200)) * 255).astype(np.uint8)
+    for rect in (data.DEFAULT_CROP["left"], data.DEFAULT_CROP["right"]):
+        x, y, w, h = data.crop_px(rect, 200, 200)
+        pad = cv2.copyMakeBorder(frame, 300, 300, 300, 300, cv2.BORDER_REPLICATE)
+        for ox, oy in ((0, 0), (5, -3), (-90, 0), (0, 160), (-150, -150), (200, 7)):
+            want = cv2.resize(pad[300 + y + oy:300 + y + oy + h, 300 + x + ox:300 + x + ox + w], (64, 64),
+                              interpolation=cv2.INTER_AREA)
+            got = data.prep_eye(frame, "left", 64, rect, offset=(ox, oy))
+            if not np.array_equal(got, want):
+                return f"prep_eye with offset ({ox}, {oy}) is not the crop of the edge-padded frame"
+    return None
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="facet_eye_selftest_"))
     try:
@@ -193,7 +250,8 @@ def main():
               + (f" ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else ""), flush=True)
         made = [write_session(cv2, tmp / "sessions" / f"2026-01-0{i + 1}_00-00-00", seed=i, off_dot=i == 1) for i in range(2)]
         from . import data, export, model, train
-        why = check_marks(data, tmp / "sessions" / "2026-01-01_00-00-00", made[0][0]) \
+        why = check_slip(cv2, data) \
+            or check_marks(data, tmp / "sessions" / "2026-01-01_00-00-00", made[0][0]) \
             or check_blinks(data, tmp / "sessions" / "2026-01-01_00-00-00", made[0][1]) \
             or check_augment_moves_pupils(torch, torch.nn.functional, train)
         if why:
@@ -212,6 +270,15 @@ def main():
             return 1
         if meta.get("pupil_output") is not True or meta.get("outputs", {}).get("pupil") != [3]:
             print("FAIL: the pupil marks did not give a pupil output (model_meta.json v3.1)")
+            return 1
+        from .slip import Reference
+        refs = meta.get("slip_reference") or {}
+        if set(refs) != {"left", "right"} or any(Reference.from_json(refs[e]) is None
+                                                 or Reference.from_json(refs[e]).to_json() != refs[e] for e in refs):
+            print("FAIL: model_meta.json has no usable slip_reference for both eyes")
+            return 1
+        if set(meta.get("slip_offsets") or {}) != {"2026-01-01_00-00-00", "2026-01-02_00-00-00"}:
+            print("FAIL: model_meta.json slip_offsets does not list both recordings")
             return 1
         left_out = {(p["session"], p["step"], p["eye"]) for p in meta.get("left_out_prompts", [])}
         if left_out != {("2026-01-02_00-00-00", made[1][2], e) for e in ("left", "right")}:

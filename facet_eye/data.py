@@ -37,6 +37,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import slip
+
 NAN = float("nan")
 NCOL = 14
 YAW, PITCH, OPEN, SQUINT, WIDE, EYE, GAZE_OK, PHASE, BROW_UP, BROW_DOWN, ONSET, PUP_X, PUP_Y, PUP_VIS = range(NCOL)
@@ -84,11 +86,18 @@ def crop_px(rect, width, height):
     return x0, y0, x1 - x0, y1 - y0
 
 
-def prep_eye(gray, eye, size, rect=None, mirror=True):
-    """Camera frame (uint8 H x W, grey) -> size x size uint8: crop to rect (None = whole frame), resize with
-    cv2.INTER_AREA, then mirror the right eye. Same in training and live."""
+def prep_eye(gray, eye, size, rect=None, mirror=True, offset=None):
+    """Camera frame (uint8 H x W, grey) -> size x size uint8: crop to rect (None = whole frame) moved by offset (whole
+    camera px (dx, dy): where the face slipped to, slip.SlipFollower; beyond the frame the edge pixels repeat), resize
+    with cv2.INTER_AREA, then mirror the right eye. Same in training and live."""
     if rect is not None:
         x, y, w, h = crop_px(rect, gray.shape[1], gray.shape[0])
+        dx, dy = (int(round(offset[0])), int(round(offset[1]))) if offset else (0, 0)
+        x, y = x + dx, y + dy
+        if x < 0 or y < 0 or x + w > gray.shape[1] or y + h > gray.shape[0]:
+            pad = max(-x, -y, x + w - gray.shape[1], y + h - gray.shape[0])
+            gray = cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            x, y = x + pad, y + pad
         gray = gray[y:y + h, x:x + w]
     img = cv2.resize(np.ascontiguousarray(gray), (size, size), interpolation=cv2.INTER_AREA)
     if mirror and eye == "right":
@@ -213,6 +222,7 @@ class Session:
         self.rows = self._read_rows()
         self.marks = read_marks(marks if marks is not None else self.folder / MANUAL_FILE)
         self.pupil_stats = {}
+        self.slip_offset = {}       # {eye: (dx, dy)} camera px: where this recording's face sits (slip.align_sessions)
 
     @property
     def name(self):
@@ -339,7 +349,8 @@ class Session:
             if len(ok) < 30:
                 continue
             rows = [r for r, _ in ok]
-            ims = np.stack([prep_eye(f, eye, BLINK_SIZE, crop.get(eye) if crop else None, mirror=False)
+            ims = np.stack([prep_eye(f, eye, BLINK_SIZE, crop.get(eye) if crop else None, mirror=False,
+                                     offset=self.slip_offset.get(eye))
                             for _, f in ok]).astype(np.float32)
             d = np.abs(ims - np.median(ims, 0)).mean((1, 2))
             base = float(np.median(d))
@@ -460,7 +471,8 @@ class Session:
 
     def load(self, size, crop, opts=None):
         """(images uint8 [N, size, size], labels float32 [N, NCOL], step index int64 [N]). Pupil labels (from the marks)
-        are mapped into the network input: crop, scale to 0..1, mirror the right eye."""
+        are mapped into the network input: crop (moved by the recording's slip offset), scale to 0..1, mirror the right
+        eye."""
         opts = opts or {}
         pupils = self.pupil_targets() if self.marks else {}
         blinks = self.blink_targets(crop) if opts.get("blink_labels", True) else {}
@@ -485,13 +497,16 @@ class Session:
             if g is None:
                 continue
             eye = r["eye"]
-            ims.append(prep_eye(g, eye, size, crop.get(eye) if crop else None))
+            off = self.slip_offset.get(eye) or (0, 0)
+            ims.append(prep_eye(g, eye, size, crop.get(eye) if crop else None, offset=off))
             p = pupils.get(_key(r))
             if p is not None:
                 y[PUP_X] = y[PUP_Y] = NAN
                 y[PUP_VIS] = p[2]
                 if p[2] > 0.5:
                     x0, y0, w, h = crop_px(crop[eye], g.shape[1], g.shape[0]) if crop else (0, 0, g.shape[1], g.shape[0])
+                    if crop:
+                        x0, y0 = x0 + int(round(off[0])), y0 + int(round(off[1]))
                     u, v = (p[0] - x0) / w, (p[1] - y0) / h
                     if eye == "right":
                         u = 1.0 - u
@@ -519,7 +534,8 @@ def find_sessions(*dirs):
 def auto_crop(sessions, every=3, cover=0.9, min_frac=0.6, max_frac=0.8):
     """Per eye, the square where the image follows the gaze: per pixel, how much of its brightness a quadratic in the
     dot's direction explains (R^2) over the fixation prompts; the smallest square holding `cover` of that (above the
-    median), clamped to min_frac..max_frac of the frame. Falls back to DEFAULT_CROP without enough fixations."""
+    median), clamped to min_frac..max_frac of the frame. Falls back to DEFAULT_CROP without enough fixations. Frames are
+    lined up first (moved back by each recording's slip offset), so the square fits the lined-up recordings."""
     crop = {}
     for eye in EYES:
         r2s, shape = [], None
@@ -532,6 +548,9 @@ def auto_crop(sessions, every=3, cover=0.9, min_frac=0.6, max_frac=0.8):
             if len(pick) < 200:
                 continue
             frames = s.decode([r for r, _ in pick])
+            off = s.slip_offset.get(eye)
+            if off:
+                frames = [None if f is None else slip.shift(f, -off[0], -off[1]) for f in frames]
             ok = [(f, y) for f, y in zip(frames, (y for _, y in pick)) if f is not None]
             if shape is None:
                 shape = ok[0][0].shape

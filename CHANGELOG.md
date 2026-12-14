@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Follow headset slips** (on by default, next to Keep gaze aligned): when the headset slides on your face, live
+  tracking moves the part of each camera picture the model reads to follow your eye. Before, a slip of a few pixels
+  made the gaze scatter by several degrees; now it holds. The status line shows the slip, for example "following a
+  headset slip: left 12 px right, 3 px down".
+- Training lines your recordings up first, since the headset sits a little differently each time. A new model stores
+  where your eyes sat, so following works straight away. With an older model the app takes its own picture 2 seconds
+  after live tracking starts and after each Quick calibrate or Recentre gaze.
+- HEADSET MOVED now shows only when the headset moved too far to follow, or the eye can't be found for 5 seconds.
+- `slip_warn_px` is gone from config.json; `slip_follow` turns the new following on or off.
+
 ## Build 31 (app 0.5.0)
 
 The eye tracking developed in Facet is now part of this app. **Retrain after updating:** older models still load,
